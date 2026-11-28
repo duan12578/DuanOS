@@ -170,3 +170,49 @@ test('stored untrusted error text is not rendered', async () => {
   await screen.findByText('同步失败（SYNC_FAILED）');
   expect(screen.queryByText(/private\.example|private-token/)).toBeNull();
 });
+
+test('deleting a synced ledger entry voids the sheet row before removing it locally', async () => {
+  const originalOS = Platform.OS; Object.defineProperty(Platform, 'OS', { configurable: true, value: 'web' });
+  const entry = { ...makeEntry(recognize('微信支付午饭25元'), 'existing-expense-123'), syncState: 'synced' as const };
+  await AsyncStorage.setItem('duanos:entries:v1', JSON.stringify([entry]));
+  const voidCalls: unknown[] = [];
+  global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input) === '/api/health') return { ok: true, json: async () => ({ ok: true, authenticated: true }) };
+    expect(String(input)).toBe('/api/ledger/void');
+    voidCalls.push(JSON.parse(String(init?.body)));
+    return { ok: true, json: async () => ({ ok: true, voided: true }) };
+  }) as jest.Mock;
+  const confirmSpy = jest.spyOn(window, 'confirm').mockReturnValue(true);
+  try {
+    render(<App />);
+    fireEvent.press(screen.getByRole('tab', { name: '工作台' }));
+    await screen.findByText('云端已连接');
+    fireEvent.press(await screen.findByText('删除'));
+    await screen.findByText('已撤销，表格中的记录已清除');
+    expect(voidCalls).toHaveLength(1);
+    expect(voidCalls[0]).toMatchObject({ id: entry.id, type: '支出', amountCents: 2500, account: '微信零钱' });
+    expect(await AsyncStorage.getItem('duanos:entries:v1')).toBe('[]');
+    expect(confirmSpy).toHaveBeenCalledWith('确定删除这条记录？表格中的记录也会清除。');
+  } finally { Object.defineProperty(Platform, 'OS', { configurable: true, value: originalOS }); confirmSpy.mockRestore(); }
+});
+
+test('a failed void keeps the synced entry and reports the safe code', async () => {
+  const originalOS = Platform.OS; Object.defineProperty(Platform, 'OS', { configurable: true, value: 'web' });
+  const entry = { ...makeEntry(recognize('微信支付午饭25元'), 'existing-expense-123'), syncState: 'synced' as const };
+  await AsyncStorage.setItem('duanos:entries:v1', JSON.stringify([entry]));
+  global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+    if (String(input) === '/api/health') return { ok: true, json: async () => ({ ok: true, authenticated: true }) };
+    return { ok: false, json: async () => ({ ok: false, error: 'BRIDGE_REMOTE_NOT_FOUND' }) };
+  }) as jest.Mock;
+  const confirmSpy = jest.spyOn(window, 'confirm').mockReturnValue(true);
+  try {
+    render(<App />);
+    fireEvent.press(screen.getByRole('tab', { name: '工作台' }));
+    await screen.findByText('云端已连接');
+    fireEvent.press(await screen.findByText('删除'));
+    await screen.findByText('撤销失败（BRIDGE_REMOTE_NOT_FOUND），表格中的记录未清除，本地记录已保留');
+    const stored = JSON.parse((await AsyncStorage.getItem('duanos:entries:v1'))!);
+    expect(stored).toHaveLength(1);
+    expect(stored[0].id).toBe(entry.id);
+  } finally { Object.defineProperty(Platform, 'OS', { configurable: true, value: originalOS }); confirmSpy.mockRestore(); }
+});

@@ -1,7 +1,7 @@
 const LEDGER_SHEET = '记账流水';
-const ALLOWED_ACTIONS = ['ledger.append', 'ledger.receipt'];
+const ALLOWED_ACTIONS = ['ledger.append', 'ledger.receipt', 'ledger.void'];
 const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000;
-const SAFE_ERROR_CODES = ['NOT_CONFIGURED', 'STALE_REQUEST', 'INVALID_REQUEST', 'INVALID_SIGNATURE', 'LEDGER_SHEET_NOT_FOUND', 'SHEET_NOT_WRITTEN'];
+const SAFE_ERROR_CODES = ['NOT_CONFIGURED', 'STALE_REQUEST', 'INVALID_REQUEST', 'INVALID_SIGNATURE', 'LEDGER_SHEET_NOT_FOUND', 'SHEET_NOT_WRITTEN', 'NOT_FOUND'];
 
 function safeErrorCode_(error) {
   return error && typeof error.message === 'string' && SAFE_ERROR_CODES.indexOf(error.message) >= 0 ? error.message : 'BRIDGE_REQUEST_FAILED';
@@ -20,7 +20,10 @@ function canonicalMessage_(request) {
 }
 
 function signature_(secret, message) {
-  return Utilities.base64EncodeWebSafe(Utilities.computeHmacSha256Signature(message, secret)).replace(/=+$/, '');
+  // computeHmacSha256Signature converts plain strings to bytes as ASCII, which
+  // replaces every non-ASCII character with '?'. Sign explicit UTF-8 bytes so
+  // Chinese ledger content verifies the same way Node computes it.
+  return Utilities.base64EncodeWebSafe(Utilities.computeHmacSha256Signature(Utilities.newBlob(message).getBytes(), Utilities.newBlob(secret).getBytes())).replace(/=+$/, '');
 }
 
 function constantTimeEqual_(left, right) {
@@ -45,6 +48,33 @@ function validPayload_(p, requestId) {
 
 function ledgerRow_(p) {
   return [p.date, p.type, p.category, (p.amountCents / 100).toFixed(2), p.account.trim(), p.content.trim(), p.note.trim(), p.counterpartyAccount.trim(), Utilities.formatDate(new Date(p.recordedAt), 'Asia/Shanghai', 'yyyy-MM-dd HH:mm:ss')];
+}
+
+function cellText_(value) {
+  if (value instanceof Date) return Utilities.formatDate(value, 'Asia/Shanghai', 'yyyy-MM-dd HH:mm:ss');
+  if (value === null || value === undefined) return '';
+  return String(value).trim();
+}
+
+function rowsMatch_(row, expected) {
+  if (!row || row.length < 9) return false;
+  for (var i = 0; i < 9; i++) {
+    if (i === 3) {
+      var a = parseFloat(row[i]); var b = parseFloat(expected[i]);
+      if (!isFinite(a) || !isFinite(b) || Math.abs(a - b) > 0.004) return false;
+    } else if (cellText_(row[i]) !== cellText_(expected[i])) return false;
+  }
+  return true;
+}
+
+function findLedgerRow_(sheet, expected) {
+  var lastRow = sheet.getLastRow();
+  if (lastRow < 1) return 0;
+  var values = sheet.getRange(1, 1, lastRow, 9).getValues();
+  for (var r = values.length - 1; r >= 0; r--) {
+    if (rowsMatch_(values[r], expected)) return r + 1;
+  }
+  return 0;
 }
 
 function receiptBody_(p) {
@@ -74,6 +104,19 @@ function doPost(e) {
         sheet.appendRow(ledgerRow_(request.payload));
         properties.setProperty(stateKey, 'sheet_written');
         return output_({ ok: true, duplicate: false });
+      }
+      if (request.action === 'ledger.void') {
+        if (state === 'voided') return output_({ ok: true, duplicate: true });
+        if (state !== 'sheet_written' && state !== 'complete') throw new Error('NOT_FOUND');
+        var spreadsheetId = properties.getProperty('SPREADSHEET_ID');
+        if (!spreadsheetId) throw new Error('NOT_CONFIGURED');
+        var sheet = SpreadsheetApp.openById(spreadsheetId).getSheetByName(LEDGER_SHEET);
+        if (!sheet) throw new Error('LEDGER_SHEET_NOT_FOUND');
+        var row = findLedgerRow_(sheet, ledgerRow_(request.payload));
+        if (!row) throw new Error('NOT_FOUND');
+        sheet.getRange(row, 1, 1, 9).clearContent();
+        properties.setProperty(stateKey, 'voided');
+        return output_({ ok: true, duplicate: false, voided: true, row: row });
       }
       if (state === 'complete') return output_({ ok: true, duplicate: true });
       if (state !== 'sheet_written') throw new Error('SHEET_NOT_WRITTEN');

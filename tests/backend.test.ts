@@ -8,6 +8,7 @@ import { onRequestPost as login } from '../functions/api/auth/login.ts';
 import { onRequestPost as logout } from '../functions/api/auth/logout.ts';
 import { onRequestGet as health } from '../functions/api/health.ts';
 import { onRequestPost as writeLedger } from '../functions/api/ledger.ts';
+import { onRequestPost as voidLedger } from '../functions/api/ledger-void.ts';
 import type { Env, KVNamespaceLike, StoredSession } from '../functions/_lib/types.ts';
 
 class MemoryKV implements KVNamespaceLike {
@@ -63,6 +64,52 @@ test('logout deletes server session and rejects cross-origin requests', async ()
 });
 
 test('ledger requires a valid owner session', async () => { assert.equal((await writeLedger({ request: post('/api/ledger', payload), env: envWith() })).status, 401); });
+
+test('ledger void requires a session, validates the payload and clears the KV state', async () => {
+  assert.equal((await voidLedger({ request: post('/api/ledger/void', payload), env: envWith() })).status, 401);
+  const kv = new MemoryKV(); const cookie = await putSession(kv); const env = envWith({ DUANOS_KV: kv });
+  assert.equal((await voidLedger({ request: post('/api/ledger/void', { ...payload, amountCents: -1 }, cookie), env })).status, 400);
+  const evil = post('/api/ledger/void', payload, cookie); evil.headers.set('Origin', 'https://evil.example');
+  assert.equal((await voidLedger({ request: evil, env })).status, 403);
+  await kv.put(`ledger:${payload.id}`, 'complete');
+  const actions: string[] = []; const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_input, init) => { actions.push((JSON.parse(String(init?.body)) as { action: string }).action); return Response.json({ ok: true, voided: true }); };
+  try {
+    const response = await voidLedger({ request: post('/api/ledger/void', payload, cookie), env });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { ok: true, voided: true });
+    assert.deepEqual(actions, ['ledger.void']);
+    assert.equal(kv.data.has(`ledger:${payload.id}`), false);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('ledger void maps a missing sheet row to BRIDGE_REMOTE_NOT_FOUND without touching KV', async () => {
+  const kv = new MemoryKV(); const cookie = await putSession(kv); const env = envWith({ DUANOS_KV: kv });
+  await kv.put(`ledger:${payload.id}`, 'complete');
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => Response.json({ ok: false, error: 'NOT_FOUND' });
+  try {
+    const response = await voidLedger({ request: post('/api/ledger/void', payload, cookie), env });
+    assert.equal(response.status, 502);
+    assert.deepEqual(await response.json(), { ok: false, error: 'BRIDGE_REMOTE_NOT_FOUND' });
+    assert.equal(kv.data.get(`ledger:${payload.id}`), 'complete');
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('ledger void keeps the confirmed void when the KV cleanup fails', async () => {
+  const kv = new MemoryKV(); const cookie = await putSession(kv);
+  const env = envWith({ DUANOS_KV: { get: (k: string) => kv.get(k), put: (k: string, v: string) => kv.put(k, v), delete: async () => { throw new Error('kv unavailable'); } } });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => Response.json({ ok: true, voided: true });
+  const errors: unknown[][] = []; const originalError = console.error;
+  console.error = (...args: unknown[]) => { errors.push(args); };
+  try {
+    const response = await voidLedger({ request: post('/api/ledger/void', payload, cookie), env });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { ok: true, voided: true });
+    assert.deepEqual(errors, [['LEDGER_VOID_STATE_DELETE_ERROR']]);
+  } finally { globalThis.fetch = originalFetch; console.error = originalError; }
+});
 
 test('HMAC signing matches a fixed vector and covers action and payload', async () => {
   const message = canonicalMessage(1726185600000, payload.id, 'ledger.append', payload);

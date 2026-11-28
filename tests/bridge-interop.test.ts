@@ -24,16 +24,22 @@ function script(overrides: { properties?: Record<string, string>; missingSheet?:
     ContentService: { MimeType: { JSON: 'json' }, createTextOutput(text: string) { return { text, setMimeType() { return this; } }; } },
     PropertiesService: { getScriptProperties() { if (overrides.failure !== undefined) throw overrides.failure; return { getProperty(key: string) { return properties.get(key) ?? null; }, setProperty(key: string, value: string) { properties.set(key, value); } }; } },
     Utilities: {
-      computeHmacSha256Signature(message: string, key: string) {
-        signedMessages.push(message);
-        // Apps Script's default string encoding is UTF-8; signed bytes model its Byte[].
-        return [...createHmac('sha256', Buffer.from(key, 'utf8')).update(Buffer.from(message, 'utf8')).digest()].map(b => b > 127 ? b - 256 : b);
+      newBlob(data: string | number[]) {
+        const bytes = typeof data === 'string' ? [...Buffer.from(data, 'utf8')] : [...data];
+        return { getBytes() { return bytes; } };
+      },
+      computeHmacSha256Signature(message: string | number[], key: string | number[]) {
+        const msgBytes = typeof message === 'string' ? Buffer.from(message, 'utf8') : Buffer.from(message);
+        const keyBytes = typeof key === 'string' ? Buffer.from(key, 'utf8') : Buffer.from(key);
+        signedMessages.push(msgBytes.toString('utf8'));
+        // The fixed signature_ passes explicit UTF-8 bytes; model its Byte[] input.
+        return [...createHmac('sha256', keyBytes).update(msgBytes).digest()].map(b => b > 127 ? b - 256 : b);
       },
       base64EncodeWebSafe(bytes: number[]) { return Buffer.from(bytes).toString('base64').replace(/\+/g, '-').replace(/\//g, '_'); },
       formatDate(date: Date) { return new Date(date.getTime() + 8 * 3600_000).toISOString().replace('T', ' ').slice(0, 19); },
     },
     LockService: { getScriptLock() { return { waitLock() {}, releaseLock() {} }; } },
-    SpreadsheetApp: { openById(id: string) { assert.equal(id, 'mock-spreadsheet-id'); return { getSheetByName(name: string) { assert.equal(name, '记账流水'); return overrides.missingSheet ? null : { appendRow(row: unknown[]) { rows.push(Array.from(row)); } }; } }; } },
+    SpreadsheetApp: { openById(id: string) { assert.equal(id, 'mock-spreadsheet-id'); return { getSheetByName(name: string) { assert.equal(name, '记账流水'); if (overrides.missingSheet) return null; return { appendRow(row: unknown[]) { rows.push(Array.from(row)); }, getLastRow() { let n = rows.length; while (n > 0 && rows[n - 1].every(c => c === '' || c === null || c === undefined)) n--; return n; }, getRange(row: number, col: number, numRows: number, numCols: number) { return { getValues() { return rows.slice(row - 1, row - 1 + numRows).map(r => Array.from({ length: numCols }, (_, i) => r[col - 1 + i] ?? '')); }, clearContent() { for (let i = row - 1; i < row - 1 + numRows; i++) { if (rows[i]) rows[i] = Array(9).fill(''); } } }; } }; } }; } },
     MailApp: { sendEmail(...args: unknown[]) { if (failures-- > 0) throw new Error(sensitive); mails.push(args); } },
   });
   vm.runInContext(source, context);
@@ -42,7 +48,7 @@ function script(overrides: { properties?: Record<string, string>; missingSheet?:
   return { context, evaluate, post, properties, rows, mails, logs, signedMessages };
 }
 
-async function request(p: LedgerPayload = transfer, action: 'ledger.append' | 'ledger.receipt' = 'ledger.append', timestamp = Date.now()) {
+async function request(p: LedgerPayload = transfer, action: 'ledger.append' | 'ledger.receipt' | 'ledger.void' = 'ledger.append', timestamp = Date.now()) {
   return { timestamp, requestId: p.id, action, payload: p, signature: await signBridge(secret, canonicalMessage(timestamp, p.id, action, p)) };
 }
 
@@ -67,6 +73,44 @@ test('Cloudflare and Apps Script canonical payload/message/UTF-8 HMAC agree acro
       assert.equal(remote.signedMessages.at(-1), message);
     }
   }
+});
+
+test('ledger.void clears only the newest matching row and is idempotent', async () => {
+  const remote = script();
+  const first = await request({ ...transfer, id: 'void-first-123' }, 'ledger.append');
+  const second = await request({ ...transfer, id: 'void-second-123' }, 'ledger.append');
+  assert.deepEqual(remote.post(first), { ok: true, duplicate: false });
+  assert.deepEqual(remote.post(second), { ok: true, duplicate: false });
+  assert.equal(remote.rows.length, 2);
+  // Both rows hold identical content; the newest one goes first.
+  const voidSecond = await request({ ...transfer, id: 'void-second-123' }, 'ledger.void');
+  assert.deepEqual(remote.post(voidSecond), { ok: true, duplicate: false, voided: true, row: 2 });
+  assert.deepEqual(remote.rows[1], Array(9).fill(''));
+  assert.deepEqual(remote.rows[0], ledgerRow(transfer));
+  assert.deepEqual(remote.post(voidSecond), { ok: true, duplicate: true });
+  assert.deepEqual(remote.rows[1], Array(9).fill(''));
+  const voidFirst = await request({ ...transfer, id: 'void-first-123' }, 'ledger.void');
+  assert.deepEqual(remote.post(voidFirst), { ok: true, duplicate: false, voided: true, row: 1 });
+  assert.deepEqual(remote.rows[0], Array(9).fill(''));
+  // Never appended: nothing to void.
+  const neverWritten = await request({ ...transfer, id: 'void-never-123' }, 'ledger.void');
+  assert.deepEqual(remote.post(neverWritten), { ok: false, error: 'NOT_FOUND' });
+});
+
+test('ledger.void reports NOT_FOUND when the row is already gone, and matches numeric amounts and Date cells', async () => {
+  const orphan = script({ properties: { ['ledger:orphan-123']: 'complete' } });
+  const voidOrphan = await request({ ...transfer, id: 'orphan-123' }, 'ledger.void');
+  assert.deepEqual(orphan.post(voidOrphan), { ok: false, error: 'NOT_FOUND' });
+  const remote = script();
+  const appended = await request(transfer, 'ledger.append');
+  assert.deepEqual(remote.post(appended), { ok: true, duplicate: false });
+  // Simulate Sheets returning the amount as a number and recordedAt as a Date.
+  // The Date must be created inside the vm realm for `instanceof Date` to hold.
+  remote.rows[0][3] = 10;
+  remote.evaluate('input[0][8] = new Date("2026-10-04T13:26:00+08:00")', remote.rows);
+  const voided = await request(transfer, 'ledger.void');
+  assert.deepEqual(remote.post(voided), { ok: true, duplicate: false, voided: true, row: 1 });
+  assert.deepEqual(remote.rows[0], Array(9).fill(''));
 });
 
 test('Apps Script returns only fixed safe rejection codes and never writes for rejected requests', async () => {
