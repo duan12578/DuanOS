@@ -8,7 +8,7 @@ import { onRequestPost as login } from '../functions/api/auth/login.ts';
 import { onRequestPost as logout } from '../functions/api/auth/logout.ts';
 import { onRequestGet as health } from '../functions/api/health.ts';
 import { onRequestPost as writeLedger } from '../functions/api/ledger.ts';
-import { onRequestPost as voidLedger } from '../functions/api/ledger-void.ts';
+import { onRequestPost as voidLedger } from '../functions/api/ledger/void.ts';
 import type { Env, KVNamespaceLike, StoredSession } from '../functions/_lib/types.ts';
 
 class MemoryKV implements KVNamespaceLike {
