@@ -1,7 +1,7 @@
-import { bridgeFailureCode, callBridge } from '../_lib/bridge.ts';
-import { validateLedgerPayload } from '../_lib/ledger.ts';
-import { json, sameOrigin, sessionFor } from '../_lib/security.ts';
-import type { PagesHandler } from '../_lib/types.ts';
+import { bridgeFailureCode, callBridge } from '../../_lib/bridge.ts';
+import { validateLedgerPayload } from '../../_lib/ledger.ts';
+import { json, sameOrigin, sessionFor } from '../../_lib/security.ts';
+import type { PagesHandler } from '../../_lib/types.ts';
 
 export const onRequestPost: PagesHandler = async ({ request, env }) => {
   if (!sameOrigin(request)) return json({ ok: false, error: 'ORIGIN_REJECTED' }, 403);

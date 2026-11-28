@@ -59,7 +59,11 @@ function cellText_(value) {
 function rowsMatch_(row, expected) {
   if (!row || row.length < 9) return false;
   for (var i = 0; i < 9; i++) {
-    if (i === 3) {
+    if (i === 0 && row[0] instanceof Date) {
+      // Column A is a date-typed cell: getValues() returns a midnight Date,
+      // while ledgerRow_ expects the plain 'yyyy-MM-dd' string.
+      if (Utilities.formatDate(row[0], 'Asia/Shanghai', 'yyyy-MM-dd') !== cellText_(expected[0])) return false;
+    } else if (i === 3) {
       var a = parseFloat(row[i]); var b = parseFloat(expected[i]);
       if (!isFinite(a) || !isFinite(b) || Math.abs(a - b) > 0.004) return false;
     } else if (cellText_(row[i]) !== cellText_(expected[i])) return false;

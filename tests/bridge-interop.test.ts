@@ -36,7 +36,7 @@ function script(overrides: { properties?: Record<string, string>; missingSheet?:
         return [...createHmac('sha256', keyBytes).update(msgBytes).digest()].map(b => b > 127 ? b - 256 : b);
       },
       base64EncodeWebSafe(bytes: number[]) { return Buffer.from(bytes).toString('base64').replace(/\+/g, '-').replace(/\//g, '_'); },
-      formatDate(date: Date) { return new Date(date.getTime() + 8 * 3600_000).toISOString().replace('T', ' ').slice(0, 19); },
+      formatDate(date: Date, _timezone: string, format: string) { const text = new Date(date.getTime() + 8 * 3600_000).toISOString().replace('T', ' ').slice(0, 19); return format === 'yyyy-MM-dd' ? text.slice(0, 10) : text; },
     },
     LockService: { getScriptLock() { return { waitLock() {}, releaseLock() {} }; } },
     SpreadsheetApp: { openById(id: string) { assert.equal(id, 'mock-spreadsheet-id'); return { getSheetByName(name: string) { assert.equal(name, '记账流水'); if (overrides.missingSheet) return null; return { appendRow(row: unknown[]) { rows.push(Array.from(row)); }, getLastRow() { let n = rows.length; while (n > 0 && rows[n - 1].every(c => c === '' || c === null || c === undefined)) n--; return n; }, getRange(row: number, col: number, numRows: number, numCols: number) { return { getValues() { return rows.slice(row - 1, row - 1 + numRows).map(r => Array.from({ length: numCols }, (_, i) => r[col - 1 + i] ?? '')); }, clearContent() { for (let i = row - 1; i < row - 1 + numRows; i++) { if (rows[i]) rows[i] = Array(9).fill(''); } } }; } }; } }; } },
@@ -108,6 +108,19 @@ test('ledger.void reports NOT_FOUND when the row is already gone, and matches nu
   // The Date must be created inside the vm realm for `instanceof Date` to hold.
   remote.rows[0][3] = 10;
   remote.evaluate('input[0][8] = new Date("2026-10-04T13:26:00+08:00")', remote.rows);
+  const voided = await request(transfer, 'ledger.void');
+  assert.deepEqual(remote.post(voided), { ok: true, duplicate: false, voided: true, row: 1 });
+  assert.deepEqual(remote.rows[0], Array(9).fill(''));
+});
+
+test('ledger.void matches a date-typed first column returned as a Date', async () => {
+  const remote = script();
+  const appended = await request(transfer, 'ledger.append');
+  assert.deepEqual(remote.post(appended), { ok: true, duplicate: false });
+  // Sheets stores column A as a date: getValues() returns a midnight Date,
+  // while ledgerRow_ expects the plain 'yyyy-MM-dd' string.
+  // The Date must be created inside the vm realm for `instanceof Date` to hold.
+  remote.evaluate('input[0][0] = new Date("2026-10-04T00:00:00+08:00")', remote.rows);
   const voided = await request(transfer, 'ledger.void');
   assert.deepEqual(remote.post(voided), { ok: true, duplicate: false, voided: true, row: 1 });
   assert.deepEqual(remote.rows[0], Array(9).fill(''));
