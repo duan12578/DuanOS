@@ -7,7 +7,7 @@ import * as Crypto from 'expo-crypto';
 import { beijingDate, decodeEntries, kinds, labels, makeEntry, recognize, totals, validate } from './src/domain';
 import type { Draft, Entry, Kind } from './src/domain';
 import { cancel, schedule } from './src/notifications';
-import { fetchCloudStatus, loginOwner, logoutOwner, syncLedgerEntry, type CloudStatus } from './src/cloud';
+import { fetchCloudStatus, loginOwner, logoutOwner, syncLedgerEntry, voidLedgerEntry, type CloudStatus } from './src/cloud';
 import { pendingSyncCount, updateSync } from './src/sync';
 import { receiptPendingMessage, safeSyncErrorCode, syncErrorLabel } from './src/sync-errors';
 
@@ -117,15 +117,26 @@ function DuanOS() {
         catch (failure) { await cancel(entry.id); throw failure; }
         setMessage('通知已安排'); return;
       }
+      if (action === 'delete' && entry.kind === 'ledger' && entry.syncState === 'synced' && cloud.authenticated) {
+        // Void the sheet row first: if the bridge cannot clear it, keep the local
+        // record so the user can retry instead of losing the only trace of it.
+        try { await voidLedgerEntry(entry); }
+        catch (failure) {
+          const code = safeSyncErrorCode(failure instanceof Error ? failure.message : undefined);
+          setMessage(`撤销失败（${code}），表格中的记录未清除，本地记录已保留`);
+          return;
+        }
+      }
       if (entry.kind === 'reminder') await cancel(entry.notificationId || entry.id);
       await persist(action === 'delete' ? entries.filter(e => e.id !== entry.id) : entries.map(e => e.id === entry.id ? { ...e, done: !e.done, ...(e.kind === 'reminder' ? { notificationState: 'cancelled' as const } : {}) } : e));
-      setMessage(action === 'delete' ? '记录已删除' : '状态已更新');
+      setMessage(action === 'delete' ? (entry.kind === 'ledger' && entry.syncState === 'synced' && cloud.authenticated ? '已撤销，表格中的记录已清除' : '记录已删除') : '状态已更新');
     } catch { setMessage('操作未完成，请重试。若通知已取消，请使用“重试通知”重新安排。'); }
     finally { lock.current = false; setBusy(false); }
   };
   const remove = (e: Entry) => {
-    if (Platform.OS === 'web') { if (window.confirm('确定删除这条记录？')) void mutate(e, 'delete'); }
-    else Alert.alert('删除记录', '删除后无法撤销。', [{ text: '取消', style: 'cancel' }, { text: '删除', style: 'destructive', onPress: () => void mutate(e, 'delete') }]);
+    const syncedLedger = e.kind === 'ledger' && e.syncState === 'synced' && cloud.authenticated;
+    if (Platform.OS === 'web') { if (window.confirm(syncedLedger ? '确定删除这条记录？表格中的记录也会清除。' : '确定删除这条记录？')) void mutate(e, 'delete'); }
+    else Alert.alert('删除记录', syncedLedger ? '这条已同步到 Google Sheets，删除后表格中的记录也会清除。' : '删除后无法撤销。', [{ text: '取消', style: 'cancel' }, { text: '删除', style: 'destructive', onPress: () => void mutate(e, 'delete') }]);
   };
   const today = beijingDate(); const summary = totals(entries, today); const all = totals(entries);
   const pending = entries.filter(e => (e.kind === 'todo' || e.kind === 'reminder') && !e.done);

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ledgerPayload, syncLedgerEntry } from '../src/cloud.ts';
+import { ledgerPayload, syncLedgerEntry, voidLedgerEntry } from '../src/cloud.ts';
 import { pendingSyncCount, updateSync } from '../src/sync.ts';
 import { decodeEntries, makeEntry, recognize } from '../src/domain.ts';
 import { bridgeErrorCodes, cloudErrorCodes, safeSyncErrorCode, syncErrorLabel } from '../src/sync-errors.ts';
@@ -46,6 +46,37 @@ test('cloud keeps only allowlisted codes through persistence and display', async
   }
   t.mock.method(globalThis, 'fetch', async () => Response.json(null, { status: 502 }));
   await assert.rejects(syncLedgerEntry(entry), { message: 'CLOUD_HTTP_ERROR' });
+});
+
+test('voidLedgerEntry posts the same payload to the void endpoint', async (t) => {
+  const entry = makeEntry(recognize('微信支付午饭25元', now), 'stable-id-123', now);
+  const seen: Array<{ url: string; body: unknown }> = [];
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    seen.push({ url: String(input), body: JSON.parse(String(init?.body)) });
+    return Response.json({ ok: true, voided: true });
+  });
+  assert.deepEqual(await voidLedgerEntry(entry), { voided: true });
+  assert.deepEqual(seen, [{ url: '/api/ledger/void', body: ledgerPayload(entry) }]);
+});
+
+test('voidLedgerEntry maps bridge and transport failures to safe codes', async (t) => {
+  const entry = makeEntry(recognize('工资卡转入微信钱包10元', now), 'transfer-id-123', now);
+  const raw = 'https://private.example secret=private-secret signature=private-signature Cookie=private-cookie password=private-password token=private-token';
+  const cases = [
+    { fetch: async () => { throw new Error(raw); }, code: 'CLOUD_FETCH_ERROR' },
+    { fetch: async () => Response.json({ ok: false, error: 'BRIDGE_REMOTE_NOT_FOUND' }, { status: 502 }), code: 'BRIDGE_REMOTE_NOT_FOUND' },
+    { fetch: async () => Response.json({ ok: false, error: raw }, { status: 502 }), code: 'SYNC_FAILED' },
+    { fetch: async () => new Response(raw, { status: 500 }), code: 'CLOUD_HTTP_ERROR' },
+  ];
+  for (const c of cases) {
+    t.mock.method(globalThis, 'fetch', c.fetch);
+    await assert.rejects(voidLedgerEntry(entry), { message: c.code });
+    t.mock.restoreAll();
+  }
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => { calls++; return Response.json({ ok: true, voided: true }); });
+  await assert.rejects(voidLedgerEntry({ ...entry, account: '' }), { message: 'INVALID_LEDGER_ENTRY' });
+  assert.equal(calls, 0);
 });
 
 test('cloud success and receipt retry results are unchanged', async (t) => {

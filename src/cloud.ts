@@ -54,3 +54,21 @@ export async function syncLedgerEntry(entry: Entry): Promise<{ receiptSent: bool
   }
   return { receiptSent: result.receiptSent !== false };
 }
+
+export async function voidLedgerEntry(entry: Entry): Promise<{ voided: boolean }> {
+  // Build/validate before fetch so malformed local records retain their own code.
+  const payload = ledgerPayload(entry);
+  let response: Response;
+  try { response = await fetch('/api/ledger/void', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(payload) }); }
+  catch { throw new Error('CLOUD_FETCH_ERROR'); }
+  let result: { ok?: unknown; voided?: unknown; error?: unknown } | null;
+  try { result = await response.json(); }
+  catch { throw new Error(response.ok ? 'CLOUD_JSON_ERROR' : 'CLOUD_HTTP_ERROR'); }
+  if (!response.ok || result?.ok !== true) {
+    const code = result?.error === undefined
+      ? (response.ok ? 'CLOUD_RESPONSE_ERROR' : 'CLOUD_HTTP_ERROR')
+      : safeSyncErrorCode(result.error);
+    throw new Error(code);
+  }
+  return { voided: result.voided === true };
+}

@@ -19,11 +19,12 @@ function remoteFailureCode(error: unknown): BridgeErrorCode {
     case 'INVALID_SIGNATURE': return 'BRIDGE_REMOTE_INVALID_SIGNATURE';
     case 'LEDGER_SHEET_NOT_FOUND': return 'BRIDGE_REMOTE_LEDGER_SHEET_NOT_FOUND';
     case 'SHEET_NOT_WRITTEN': return 'BRIDGE_REMOTE_SHEET_NOT_WRITTEN';
+    case 'NOT_FOUND': return 'BRIDGE_REMOTE_NOT_FOUND';
     default: return 'BRIDGE_REMOTE_ERROR';
   }
 }
 
-export type BridgeAction = 'ledger.append' | 'ledger.receipt';
+export type BridgeAction = 'ledger.append' | 'ledger.receipt' | 'ledger.void';
 export function canonicalLedger(p: LedgerPayload): string { return JSON.stringify({ id: p.id, date: p.date, type: p.type, category: p.category, amountCents: p.amountCents, account: p.account, content: p.content, note: p.note, counterpartyAccount: p.counterpartyAccount, recordedAt: p.recordedAt }); }
 export function canonicalMessage(timestamp: number, requestId: string, action: BridgeAction, payload: LedgerPayload): string { return `${timestamp}\n${requestId}\n${action}\n${canonicalLedger(payload)}`; }
 export async function signBridge(secret: string, message: string): Promise<string> {
