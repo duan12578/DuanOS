@@ -13,12 +13,14 @@ export function ledgerRowMatches(entry: Entry, row: LedgerRow): boolean {
   const type = entry.direction === 'transfer' ? '转账' : entry.direction === 'income' ? '收入' : '支出';
   if (entry.date !== row[0].trim()) return false;
   if (type !== row[1].trim()) return false;
-  if (row[2].trim() !== '') return false;
+  // Category (col 2) and note (col 6) are not stored on the local entry, so they
+  // cannot be compared here. A sheet row recorded elsewhere (e.g. via chat) often
+  // carries a category like '餐饮'; requiring it to be empty would make every
+  // pull report a spurious update for such rows.
   const amount = parseFloat(row[3]);
   if (!Number.isFinite(amount) || Math.abs(entry.amountCents / 100 - amount) > 0.004) return false;
   if (normalizeAccount(entry.account) !== normalizeAccount(row[4])) return false;
   if (entry.text.trim() !== row[5].trim()) return false;
-  if (row[6].trim() !== '') return false;
   if (entry.direction === 'transfer') {
     if (normalizeAccount(entry.counterpartyAccount ?? '') !== normalizeAccount(row[7])) return false;
   } else if (row[7].trim() !== '') return false;

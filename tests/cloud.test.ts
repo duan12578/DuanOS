@@ -181,6 +181,9 @@ test('ledgerRowMatches requires all nine fields to agree', () => {
   const entry = makeEntry(recognize('微信支付午饭25元', now), 'match-1', now);
   const row = ['2026-09-13', '支出', '', '25', '微信零钱', '微信支付午饭25元', '', '', '2026-09-13 08:00:00'] as const;
   assert.equal(ledgerRowMatches(entry, row as unknown as LedgerRow), true);
+  // Category and note are not stored on the local entry, so a sheet row carrying
+  // them (e.g. recorded via chat with category '餐饮') still exactly matches.
+  assert.equal(ledgerRowMatches(entry, ['2026-09-13', '支出', '餐饮', '25', '微信零钱', '微信支付午饭25元', '备注', '', '2026-09-13 08:00:00'] as unknown as LedgerRow), true);
   assert.equal(ledgerRowMatches(entry, ['2026-09-13', '支出', '', '26', '微信零钱', '微信支付午饭25元', '', '', '2026-09-13 08:00:00'] as unknown as LedgerRow), false);
   assert.equal(ledgerRowMatches(entry, ['2026-09-13', '收入', '', '25', '微信零钱', '微信支付午饭25元', '', '', '2026-09-13 08:00:00'] as unknown as LedgerRow), false);
   assert.equal(ledgerRowMatches(entry, ['2026-09-13', '支出', '', '25', '微信零钱', '微信支付午饭25元', '', '', '2026-09-13 08:00:01'] as unknown as LedgerRow), false);
