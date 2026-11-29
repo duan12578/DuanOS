@@ -240,3 +240,45 @@ test('lost KV writes and concurrent retries never repeat remote append/mail or h
     } finally { st.mock.restoreAll(); }
   });
 });
+
+test('ledger.list canonical payload agrees between Cloudflare and Apps Script', async () => {
+  const { canonicalLedgerList } = await import('../functions/_lib/bridge.ts');
+  const remote = script();
+  for (const since of ['2026-11-01', '2026-01-01', '2026-11-29']) {
+    assert.equal(remote.evaluate('canonicalPayload_(input, "ledger.list")', { since }), canonicalLedgerList({ since }));
+    assert.equal(remote.evaluate('validListPayload_(input, input.requestId)', { since, requestId: 'list-request-123' }), true);
+  }
+  assert.equal(remote.evaluate('validListPayload_(input, input.requestId)', { since: '2026-13-01', requestId: 'list-request-123' }), false);
+  assert.equal(remote.evaluate('validListPayload_(input, input.requestId)', { since: 'not-a-date', requestId: 'list-request-123' }), false);
+  assert.equal(remote.evaluate('validListPayload_(input, input.requestId)', { since: '2026-11-01', requestId: 'bad!id' }), false);
+});
+
+test('ledger.list returns sheet rows, skipping the header and empty rows, formatting date cells', async () => {
+  const remote = script();
+  // Seed the sheet: header + 3 data rows + an empty gap row + 1 more data row.
+  remote.rows.push(['日期', '类型', '分类', '金额', '账户', '内容', '备注', '对方账户', '记录时间']);
+  remote.rows.push(['2026-11-27', '支出', '', '30', '微信零钱', '午饭', '', '', '2026-11-27 22:50:30']);
+  remote.rows.push(['2026-11-28', '支出', '餐饮', '55', '工资卡', '源麦甜千层蛋糕', '', '', '2026-11-28 16:28:24']);
+  remote.rows.push(['2026-11-29', '支出', '', '11', '工资卡', '拉面夜宵', '', '', '2026-11-29 22:29:18']);
+  remote.rows.push(Array(9).fill(''));
+  remote.rows.push(['2026-11-29', '支出', '', '5', '信用卡', '早饭', '', '', '2026-11-29 08:06:31']);
+  // Column A is date-typed: getValues() returns a midnight Date.
+  remote.evaluate('input[1][0] = new Date("2026-11-27T00:00:00+08:00")', remote.rows);
+  const signed = { timestamp: Date.now(), requestId: 'list-request-123', action: 'ledger.list', payload: { since: '2026-11-01' }, signature: await signBridge(secret, canonicalMessage(Date.now(), 'list-request-123', 'ledger.list', { since: '2026-11-01' })) };
+  // Re-sign with the exact timestamp used in the request.
+  const fixed = { ...signed, signature: await signBridge(secret, canonicalMessage(signed.timestamp, 'list-request-123', 'ledger.list', { since: '2026-11-01' })) };
+  const result = remote.post(fixed) as { ok: boolean; rows?: unknown[][] };
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.rows, [
+    ['2026-11-27', '支出', '', '30', '微信零钱', '午饭', '', '', '2026-11-27 22:50:30'],
+    ['2026-11-28', '支出', '餐饮', '55', '工资卡', '源麦甜千层蛋糕', '', '', '2026-11-28 16:28:24'],
+    ['2026-11-29', '支出', '', '11', '工资卡', '拉面夜宵', '', '', '2026-11-29 22:29:18'],
+    ['2026-11-29', '支出', '', '5', '信用卡', '早饭', '', '', '2026-11-29 08:06:31'],
+  ]);
+  // since filters out older rows.
+  const sinceLate = { timestamp: Date.now(), requestId: 'list-request-456', action: 'ledger.list', payload: { since: '2026-11-29' }, signature: '' };
+  sinceLate.signature = await signBridge(secret, canonicalMessage(sinceLate.timestamp, 'list-request-456', 'ledger.list', { since: '2026-11-29' }));
+  const filtered = remote.post(sinceLate) as { ok: boolean; rows?: unknown[][] };
+  assert.equal(filtered.ok, true);
+  assert.equal(filtered.rows?.length, 2);
+});

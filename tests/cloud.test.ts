@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ledgerPayload, syncLedgerEntry, voidLedgerEntry } from '../src/cloud.ts';
-import { pendingSyncCount, updateSync } from '../src/sync.ts';
+import { fetchLedgerRows, ledgerPayload, syncLedgerEntry, voidLedgerEntry, type LedgerRow } from '../src/cloud.ts';
+import { ledgerRowMatches, mergeLedgerRows, pendingSyncCount, updateSync } from '../src/sync.ts';
 import { decodeEntries, makeEntry, recognize } from '../src/domain.ts';
 import { bridgeErrorCodes, cloudErrorCodes, safeSyncErrorCode, syncErrorLabel } from '../src/sync-errors.ts';
 
@@ -110,4 +110,81 @@ test('cloud distinguishes transport, HTML/HTTP and invalid success responses wit
   t.mock.method(globalThis, 'fetch', async () => { calls++; return Response.json({ ok: true }); });
   await assert.rejects(syncLedgerEntry({ ...entry, account: '' }), { message: 'INVALID_LEDGER_ENTRY' });
   assert.equal(calls, 0);
+});
+
+test('fetchLedgerRows returns validated 9-column rows and passes since', async (t) => {
+  const rows = [
+    ['2026-11-29', '支出', '', '11', '建设银行（京）工资卡', '拉面夜宵', '', '', '2026-11-29 22:29:18'],
+    ['2026-11-28', '支出', '餐饮', '55', '建设银行（京）工资卡', '源麦甜千层蛋糕', '', '', '2026-11-28 16:28:24'],
+  ];
+  const seen: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
+    seen.push(String(input));
+    return Response.json({ ok: true, rows });
+  });
+  assert.deepEqual(await fetchLedgerRows('2026-11-01'), rows);
+  assert.deepEqual(seen, ['/api/ledger/list?since=2026-11-01']);
+  t.mock.restoreAll();
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true, rows: [] }));
+  assert.deepEqual(await fetchLedgerRows(), []);
+  t.mock.restoreAll();
+});
+
+test('fetchLedgerRows rejects malformed rows and transport failures', async (t) => {
+  const bad = [
+    { rows: null },
+    { rows: {} },
+    { rows: [['2026-11-29', '支出']] },
+    { rows: [['2026-11-29', '支出', '', '11', '工资卡', '拉面', '', '', 123]] },
+    { rows: 'not-an-array' },
+  ];
+  for (const value of bad) {
+    t.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true, ...value }));
+    await assert.rejects(fetchLedgerRows(), { message: 'CLOUD_RESPONSE_ERROR' });
+    t.mock.restoreAll();
+  }
+  t.mock.method(globalThis, 'fetch', async () => { throw new Error('down'); });
+  await assert.rejects(fetchLedgerRows(), { message: 'CLOUD_FETCH_ERROR' });
+  t.mock.restoreAll();
+});
+
+test('mergeLedgerRows imports new rows, skips exact matches, updates loose matches, skips bad rows', () => {
+  const local = makeEntry(recognize('微信支付午饭25元', now), 'local-1', now);
+  const synced = { ...makeEntry(recognize('工资卡买水6元', now), 'local-2', now), syncState: 'synced' as const };
+  const rows = [
+    ['2026-09-13', '支出', '', '25', '微信零钱', '微信支付午饭25元', '', '', '2026-09-13 08:00:00'],
+    ['2026-09-13', '支出', '', '6', '工资卡', '买水（改）', '', '', '2026-09-13 08:00:00'],
+    ['2026-09-13', '支出', '', '6', '工资卡', '买水（改）', '', '', '2026-09-13 08:00:00'],
+    ['2026-09-13', '支出', '', '11', '工资卡', '拉面夜宵', '', '', '2026-09-13 22:29:18'],
+    ['bad-date', '支出', '', '11', '工资卡', '坏行', '', '', '2026-09-13 22:29:18'],
+    ['2026-09-13', '支出', '', 'not-a-number', '工资卡', '坏金额', '', '', '2026-09-13 22:29:18'],
+  ] as const;
+  const result = mergeLedgerRows([local, synced], rows as unknown as LedgerRow[]);
+  // Row 1 exact-matches local-1 (all nine fields) → skipped, not imported.
+  // Row 2 loosely matches synced local-2 (recordedAt+amount+account+date) → updated in place.
+  // Row 3 is a duplicate of row 2 within the sheet → deduped.
+  // Row 4 is new → imported. Rows 5-6 are unparseable → skipped.
+  assert.equal(result.imported, 1);
+  assert.equal(result.updated, 1);
+  assert.equal(result.skipped, 2);
+  assert.equal(result.next.length, 3);
+  const updatedEntry = result.next.find(e => e.id === 'local-2');
+  assert.equal(updatedEntry?.text, '买水（改）');
+  const imported = result.next.filter(e => e.syncState === 'synced' && e.id !== 'local-2');
+  assert.equal(imported.length, 1);
+  assert.equal(imported[0].text, '拉面夜宵');
+  assert.equal(imported[0].amountCents, 1100);
+  assert.ok(imported.every(e => e.kind === 'ledger'));
+});
+
+test('ledgerRowMatches requires all nine fields to agree', () => {
+  const entry = makeEntry(recognize('微信支付午饭25元', now), 'match-1', now);
+  const row = ['2026-09-13', '支出', '', '25', '微信零钱', '微信支付午饭25元', '', '', '2026-09-13 08:00:00'] as const;
+  assert.equal(ledgerRowMatches(entry, row as unknown as LedgerRow), true);
+  // Category and note are not stored on the local entry, so a sheet row carrying
+  // them (e.g. recorded via chat with category '餐饮') still exactly matches.
+  assert.equal(ledgerRowMatches(entry, ['2026-09-13', '支出', '餐饮', '25', '微信零钱', '微信支付午饭25元', '备注', '', '2026-09-13 08:00:00'] as unknown as LedgerRow), true);
+  assert.equal(ledgerRowMatches(entry, ['2026-09-13', '支出', '', '26', '微信零钱', '微信支付午饭25元', '', '', '2026-09-13 08:00:00'] as unknown as LedgerRow), false);
+  assert.equal(ledgerRowMatches(entry, ['2026-09-13', '收入', '', '25', '微信零钱', '微信支付午饭25元', '', '', '2026-09-13 08:00:00'] as unknown as LedgerRow), false);
+  assert.equal(ledgerRowMatches(entry, ['2026-09-13', '支出', '', '25', '微信零钱', '微信支付午饭25元', '', '', '2026-09-13 08:00:01'] as unknown as LedgerRow), false);
 });

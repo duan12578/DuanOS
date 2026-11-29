@@ -9,6 +9,7 @@ import { onRequestPost as logout } from '../functions/api/auth/logout.ts';
 import { onRequestGet as health } from '../functions/api/health.ts';
 import { onRequestPost as writeLedger } from '../functions/api/ledger.ts';
 import { onRequestPost as voidLedger } from '../functions/api/ledger/void.ts';
+import { onRequestGet as listLedger } from '../functions/api/ledger/list.ts';
 import type { Env, KVNamespaceLike, StoredSession } from '../functions/_lib/types.ts';
 
 class MemoryKV implements KVNamespaceLike {
@@ -309,4 +310,53 @@ test('public health exposes only a fixed ledger protocol revision without readin
   const response = await health({ request: new Request(origin + '/api/health'), env: envWith({ DUANOS_KV: kv }) });
   assert.deepEqual(await response.json(), { ok: true, authenticated: false, ledgerProtocol: 2 });
   assert.equal(storageCalls, 0);
+});
+
+test('ledger list requires a session, validates since, and returns bridge rows', async (t) => {
+  const get = (since: string | null) => {
+    const url = since === null ? `${origin}/api/ledger/list` : `${origin}/api/ledger/list?since=${since}`;
+    return new Request(url, { method: 'GET', headers: { Origin: origin } });
+  };
+  assert.equal((await listLedger({ request: get(null), env: envWith() })).status, 401);
+  const kv = new MemoryKV(); const cookie = await putSession(kv); const env = envWith({ DUANOS_KV: kv });
+  const authed = (since: string | null) => {
+    const req = get(since);
+    req.headers.set('Cookie', cookie);
+    return req;
+  };
+  assert.equal((await listLedger({ request: authed('2026-13-01'), env })).status, 400);
+  assert.equal((await listLedger({ request: authed('not-a-date'), env })).status, 400);
+  const evil = authed(null); evil.headers.set('Origin', 'https://evil.example');
+  assert.equal((await listLedger({ request: evil, env })).status, 403);
+  const rows = [
+    ['2026-11-29', '支出', '', '11', '工资卡', '拉面夜宵', '', '', '2026-11-29 22:29:18'],
+    ['2026-11-28', '支出', '餐饮', '55', '工资卡', '源麦甜千层蛋糕', '', '', '2026-11-28 16:28:24'],
+  ];
+  const seen: Array<{ url: string; action: string; payload: unknown }> = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const body = JSON.parse(String(init?.body));
+    seen.push({ url: String(input), action: body.action, payload: body.payload });
+    return Response.json({ ok: true, rows });
+  };
+  try {
+    const response = await listLedger({ request: authed('2026-11-01'), env });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { ok: true, rows });
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].action, 'ledger.list');
+    assert.deepEqual(seen[0].payload, { since: '2026-11-01' });
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('ledger list maps bridge failures to 502 without leaking context', async () => {
+  const kv = new MemoryKV(); const cookie = await putSession(kv); const env = envWith({ DUANOS_KV: kv });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => Response.json({ ok: false, error: 'LEDGER_SHEET_NOT_FOUND' });
+  try {
+    const req = new Request(`${origin}/api/ledger/list`, { method: 'GET', headers: { Origin: origin, Cookie: cookie } });
+    const response = await listLedger({ request: req, env });
+    assert.equal(response.status, 502);
+    assert.deepEqual(await response.json(), { ok: false, error: 'BRIDGE_REMOTE_LEDGER_SHEET_NOT_FOUND' });
+  } finally { globalThis.fetch = originalFetch; }
 });
