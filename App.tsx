@@ -7,8 +7,8 @@ import * as Crypto from 'expo-crypto';
 import { beijingDate, decodeEntries, kinds, labels, makeEntry, recognize, reviewDate, totals, validate } from './src/domain';
 import type { Draft, Entry, Kind } from './src/domain';
 import { cancel, schedule } from './src/notifications';
-import { fetchCloudStatus, fetchReviewStatuses, loginOwner, logoutOwner, syncLedgerEntry, syncReviewEntry, voidLedgerEntry, type CloudStatus } from './src/cloud';
-import { applyReviewStatuses, pendingSyncCount, recoverStuckSync, updateSync } from './src/sync';
+import { fetchCloudStatus, fetchLedgerRows, fetchReviewStatuses, loginOwner, logoutOwner, syncLedgerEntry, syncReviewEntry, voidLedgerEntry, type CloudStatus } from './src/cloud';
+import { applyReviewStatuses, mergeLedgerRows, pendingSyncCount, recoverStuckSync, updateSync } from './src/sync';
 import { receiptPendingMessage, reviewErrorLabel, safeSyncErrorCode, syncErrorLabel } from './src/sync-errors';
 
 const KEY = 'duanos:entries:v1';
@@ -62,6 +62,9 @@ function DuanOS() {
   const lock = useRef(false);
   const syncLocks = useRef(new Set<string>());
   const refreshLock = useRef(false);
+  const pullLock = useRef(false);
+  const pulledOnce = useRef(false);
+  const [pullBusy, setPullBusy] = useState(false);
   const [open, setOpen] = useState(false);
   const [raw, setRaw] = useState('');
   const [draft, setDraft] = useState<Draft | null>(null);
@@ -97,7 +100,7 @@ function DuanOS() {
   };
   const ownerLogout = async () => {
     if (authBusy) return; setAuthBusy(true);
-    try { await logoutOwner(); setPendingLocalDelete(null); setCloud({ ok: true, authenticated: false }); setMessage('已退出云端，本地记录不受影响'); }
+    try { await logoutOwner(); setPendingLocalDelete(null); pulledOnce.current = false; setCloud({ ok: true, authenticated: false }); setMessage('已退出云端，本地记录不受影响'); }
     catch { setMessage('退出失败，请稍后重试'); }
     finally { setAuthBusy(false); }
   };
@@ -172,6 +175,42 @@ function DuanOS() {
   };
   const refreshRef = useRef(refreshReviewStatuses);
   refreshRef.current = refreshReviewStatuses;
+  const pullLedger = async (silent = false) => {
+    if (!loaded || !cloud.ok || !cloud.authenticated || pullLock.current) return;
+    pullLock.current = true;
+    if (!silent) setPullBusy(true);
+    try {
+      const rows = await fetchLedgerRows();
+      const { next, imported, updated, skipped } = mergeLedgerRows(entriesRef.current, rows, () => Crypto.randomUUID());
+      if (imported > 0 || updated > 0) {
+        await persist(next);
+      }
+      if (!silent) {
+        const parts: string[] = [];
+        if (imported > 0) parts.push(`已同步 ${imported} 条云端记账`);
+        if (updated > 0) parts.push(`已更新 ${updated} 条`);
+        if (imported === 0 && updated === 0) parts.push('已是最新');
+        if (skipped > 0) parts.push(`跳过 ${skipped} 条无法解析的记录`);
+        setMessage(parts.join('，'));
+      }
+    } catch (failure) {
+      if (!silent) {
+        const code = safeSyncErrorCode(failure instanceof Error ? failure.message : undefined);
+        setMessage(`云端记账同步失败（${code}），本地记录不受影响，请稍后重试`);
+      }
+    } finally {
+      pullLock.current = false;
+      setPullBusy(false);
+    }
+  };
+  const pullRef = useRef(pullLedger);
+  pullRef.current = pullLedger;
+  useEffect(() => {
+    if (loaded && cloud.ok && cloud.authenticated && !pulledOnce.current) {
+      pulledOnce.current = true;
+      void pullRef.current(true);
+    }
+  }, [loaded, cloud.ok, cloud.authenticated]);
   useEffect(() => {
     const onAppState = (state: string) => {
       if (state === 'active') void refreshRef.current(undefined, true);
@@ -342,6 +381,7 @@ function DuanOS() {
       {tab === '数据' && <>
         <View style={s.stats}><View style={[s.card, s.stat]}><Text style={s.caption}>累计支出</Text><Text style={s.statNumber}>¥{cash(all.expense)}</Text></View><View style={[s.card, s.stat]}><Text style={s.caption}>累计收入</Text><Text style={[s.statNumber, { color: C.green }]}>¥{cash(all.income)}</Text></View></View>
         <View style={[s.card, { padding: 20, gap: 16 }]}><Text style={s.sectionTitle}>记录分布</Text>{kinds.map(k => { const count = entries.filter(e => e.kind === k).length; return <View key={k} style={{ gap: 8 }}><View style={s.rowBetween}><Text style={s.body}>{labels[k]}</Text><Text style={s.caption}>{count} 条</Text></View><View style={s.track}><View style={[s.fill, { width: `${entries.length ? count / entries.length * 100 : 0}%` }]} /></View></View>; })}</View>
+        <View style={[s.card, { padding: 20, gap: 12 }]}><Text style={s.sectionTitle}>云端记账同步</Text><Text style={s.subtitle}>{cloud.authenticated ? '把 Google Sheets 里记的账拉回本机（比如在别处记的账），已有的不会重复。' : '登录云端后，可把 Google Sheets 里记的账拉回本机。'}</Text><Button title={pullBusy ? '正在同步…' : '同步云端记账'} disabled={!loaded || pullBusy || !cloud.authenticated} onPress={() => void pullLedger()} /></View>
         <View style={[s.card, { padding: 20, gap: 12 }]}><Text style={s.sectionTitle}>数据与隐私</Text><Text style={s.subtitle}>所有记录先保存在当前设备。Owner 登录后，记账与每日复盘会经私有桥接同步；待办与提醒仅存本机；网络失败不会删除本地记录。</Text><Text style={s.caption}>金额汇总基于本地流水，不代表银行账户余额。</Text><Text style={s.caption}>DuanOS v0.2.0 · Asia/Shanghai</Text></View>
       </>}
       <Text style={s.footer}>少一点切换，多一点专注。</Text>

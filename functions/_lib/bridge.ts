@@ -25,7 +25,18 @@ export type ReviewStatusResult = {
   statuses: Record<string, ReviewStatusItem>;
 };
 
-export type BridgePayload = LedgerPayload | ReviewPayload | ReviewStatusPayload;
+export type LedgerListPayload = {
+  since: string;
+};
+
+export type LedgerRow = [string, string, string, string, string, string, string, string, string];
+
+export type LedgerListResult = {
+  ok: true;
+  rows: LedgerRow[];
+};
+
+export type BridgePayload = LedgerPayload | ReviewPayload | ReviewStatusPayload | LedgerListPayload;
 
 class BridgeError extends Error {
   readonly code: BridgeErrorCode;
@@ -48,13 +59,15 @@ function remoteFailureCode(error: unknown): BridgeErrorCode {
   }
 }
 
-export type BridgeAction = 'ledger.append' | 'ledger.receipt' | 'ledger.void' | 'review.append' | 'review.status';
+export type BridgeAction = 'ledger.append' | 'ledger.receipt' | 'ledger.void' | 'ledger.list' | 'review.append' | 'review.status';
 export function canonicalLedger(p: LedgerPayload): string { return JSON.stringify({ id: p.id, date: p.date, type: p.type, category: p.category, amountCents: p.amountCents, account: p.account, content: p.content, note: p.note, counterpartyAccount: p.counterpartyAccount, recordedAt: p.recordedAt }); }
+export function canonicalLedgerList(p: LedgerListPayload): string { return JSON.stringify({ since: p.since }); }
 export function canonicalReview(p: ReviewPayload): string { return JSON.stringify({ id: p.id, date: p.date, content: p.content, recordedAt: p.recordedAt }); }
 export function canonicalReviewStatus(p: ReviewStatusPayload): string { return JSON.stringify({ ids: p.ids }); }
 export function canonicalPayload(action: BridgeAction, payload: BridgePayload): string {
   if (action === 'review.append') return canonicalReview(payload as ReviewPayload);
   if (action === 'review.status') return canonicalReviewStatus(payload as ReviewStatusPayload);
+  if (action === 'ledger.list') return canonicalLedgerList(payload as LedgerListPayload);
   return canonicalLedger(payload as LedgerPayload);
 }
 export function canonicalMessage(timestamp: number, requestId: string, action: BridgeAction, payload: BridgePayload): string { return `${timestamp}\n${requestId}\n${action}\n${canonicalPayload(action, payload)}`; }
@@ -89,14 +102,25 @@ function parseReviewStatuses(value: unknown, expectedIds: readonly string[]): Re
   return statuses;
 }
 
+function parseLedgerRows(value: unknown): LedgerRow[] {
+  if (!Array.isArray(value)) throw new BridgeError('BRIDGE_REMOTE_ERROR');
+  const rows: LedgerRow[] = [];
+  for (const row of value) {
+    if (!Array.isArray(row) || row.length !== 9 || !row.every(cell => typeof cell === 'string')) throw new BridgeError('BRIDGE_REMOTE_ERROR');
+    rows.push(row as LedgerRow);
+  }
+  return rows;
+}
+
 export function callBridge(env: Env, action: 'review.status', payload: ReviewStatusPayload): Promise<ReviewStatusResult>;
+export function callBridge(env: Env, action: 'ledger.list', payload: LedgerListPayload): Promise<LedgerListResult>;
 export function callBridge(env: Env, action: 'review.append', payload: ReviewPayload): Promise<void>;
 export function callBridge(env: Env, action: 'ledger.append' | 'ledger.receipt' | 'ledger.void', payload: LedgerPayload): Promise<void>;
-export async function callBridge(env: Env, action: BridgeAction, payload: BridgePayload): Promise<ReviewStatusResult | void> {
+export async function callBridge(env: Env, action: BridgeAction, payload: BridgePayload): Promise<ReviewStatusResult | LedgerListResult | void> {
   const url = bridgeUrl(env.APPS_SCRIPT_WEB_APP_URL);
   if (!env.APPS_SCRIPT_SHARED_SECRET || env.APPS_SCRIPT_SHARED_SECRET.length < 32) throw new BridgeError('BRIDGE_CONFIG_ERROR');
   const timestamp = Date.now();
-  const requestId = action === 'review.status' ? crypto.randomUUID() : (payload as LedgerPayload | ReviewPayload).id;
+  const requestId = action === 'review.status' || action === 'ledger.list' ? crypto.randomUUID() : (payload as LedgerPayload | ReviewPayload).id;
   let signature: string;
   try { signature = await signBridge(env.APPS_SCRIPT_SHARED_SECRET, canonicalMessage(timestamp, requestId, action, payload)); }
   catch { throw new BridgeError('BRIDGE_SIGN_ERROR'); }
@@ -113,5 +137,8 @@ export async function callBridge(env: Env, action: BridgeAction, payload: Bridge
   if ((result as { ok?: unknown }).ok !== true) throw new BridgeError(remoteFailureCode((result as { error?: unknown }).error));
   if (action === 'review.status') {
     return { ok: true, statuses: parseReviewStatuses((result as { statuses?: unknown }).statuses, (payload as ReviewStatusPayload).ids) };
+  }
+  if (action === 'ledger.list') {
+    return { ok: true, rows: parseLedgerRows((result as { rows?: unknown }).rows) };
   }
 }

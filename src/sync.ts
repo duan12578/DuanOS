@@ -1,5 +1,71 @@
 import type { Entry, ReviewState, SyncState } from './domain';
+import { ledgerEntryFromRow, normalizeAccount } from './domain.ts';
+import type { LedgerRow } from './cloud';
 import type { ReviewStatusItem } from './cloud';
+
+function beijingDateTime(iso: string): string {
+  // Format an ISO timestamp as Beijing 'yyyy-MM-dd HH:mm:ss'.
+  return new Date(new Date(iso).getTime() + 8 * 3600000).toISOString().slice(0, 19).replace('T', ' ');
+}
+
+export function ledgerRowMatches(entry: Entry, row: LedgerRow): boolean {
+  if (entry.kind !== 'ledger' || !entry.amountCents || !entry.account || !entry.direction) return false;
+  const type = entry.direction === 'transfer' ? '转账' : entry.direction === 'income' ? '收入' : '支出';
+  if (entry.date !== row[0].trim()) return false;
+  if (type !== row[1].trim()) return false;
+  if (row[2].trim() !== '') return false;
+  const amount = parseFloat(row[3]);
+  if (!Number.isFinite(amount) || Math.abs(entry.amountCents / 100 - amount) > 0.004) return false;
+  if (normalizeAccount(entry.account) !== normalizeAccount(row[4])) return false;
+  if (entry.text.trim() !== row[5].trim()) return false;
+  if (row[6].trim() !== '') return false;
+  if (entry.direction === 'transfer') {
+    if (normalizeAccount(entry.counterpartyAccount ?? '') !== normalizeAccount(row[7])) return false;
+  } else if (row[7].trim() !== '') return false;
+  if (beijingDateTime(entry.createdAt) !== row[8].trim()) return false;
+  return true;
+}
+
+function ledgerLooseMatches(entry: Entry, parsed: Entry): boolean {
+  if (entry.kind !== 'ledger' || parsed.kind !== 'ledger') return false;
+  if (entry.date !== parsed.date) return false;
+  if (entry.amountCents !== parsed.amountCents) return false;
+  if (normalizeAccount(entry.account ?? '') !== normalizeAccount(parsed.account ?? '')) return false;
+  // recordedAt to the second (sheet stores seconds; local ISO has milliseconds).
+  return entry.createdAt.slice(0, 19) === parsed.createdAt.slice(0, 19);
+}
+
+export function mergeLedgerRows(entries: Entry[], rows: LedgerRow[], makeId: () => string = () => crypto.randomUUID()): { next: Entry[]; imported: number; updated: number; skipped: number } {
+  let imported = 0;
+  let updated = 0;
+  let skipped = 0;
+  // Dedupe identical rows within the sheet list first (same 9 fields).
+  const seen = new Set<string>();
+  const uniqueRows: LedgerRow[] = [];
+  for (const row of rows) {
+    const key = row.map(cell => cell.trim()).join('｜');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    uniqueRows.push(row);
+  }
+  const next = [...entries];
+  for (const row of uniqueRows) {
+    const parsed = ledgerEntryFromRow(row, makeId());
+    if (!parsed) { skipped++; continue; }
+    // Exact 9-field match: already have it.
+    if (next.some(entry => ledgerRowMatches(entry, row))) continue;
+    // Loose match (recordedAt + amount + account + date): same entry, sheet wins.
+    const looseIdx = next.findIndex(entry => entry.kind === 'ledger' && entry.syncState === 'synced' && ledgerLooseMatches(entry, parsed));
+    if (looseIdx >= 0) {
+      next[looseIdx] = { ...next[looseIdx], text: parsed.text, date: parsed.date, amountCents: parsed.amountCents, account: parsed.account, counterpartyAccount: parsed.counterpartyAccount, direction: parsed.direction };
+      updated++;
+      continue;
+    }
+    next.push(parsed);
+    imported++;
+  }
+  return { next, imported, updated, skipped };
+}
 
 type ReviewPatch = Partial<Pick<Entry, 'reviewState' | 'notionPageUrl' | 'reviewError'>>;
 

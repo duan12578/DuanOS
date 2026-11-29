@@ -1,7 +1,7 @@
 const LEDGER_SHEET = '记账流水';
 const REVIEW_SHEET = '复盘收件箱';
 const REVIEW_HEADERS = ['id', 'date', 'content', 'recordedAt', 'state', 'retryCount', 'notionPageUrl', 'error', 'updatedAt'];
-const ALLOWED_ACTIONS = ['ledger.append', 'ledger.receipt', 'ledger.void', 'review.append', 'review.status'];
+const ALLOWED_ACTIONS = ['ledger.append', 'ledger.receipt', 'ledger.void', 'ledger.list', 'review.append', 'review.status'];
 const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000;
 const SAFE_ERROR_CODES = ['NOT_CONFIGURED', 'STALE_REQUEST', 'INVALID_REQUEST', 'INVALID_SIGNATURE', 'LEDGER_SHEET_NOT_FOUND', 'SHEET_NOT_WRITTEN', 'NOT_FOUND'];
 
@@ -19,6 +19,9 @@ function canonicalPayload_(p, action) {
   }
   if (action === 'review.status') {
     return JSON.stringify({ ids: p.ids });
+  }
+  if (action === 'ledger.list') {
+    return JSON.stringify({ since: p.since });
   }
   return JSON.stringify({ id: p.id, date: p.date, type: p.type, category: p.category, amountCents: p.amountCents, account: p.account, content: p.content, note: p.note, counterpartyAccount: p.counterpartyAccount, recordedAt: p.recordedAt });
 }
@@ -73,9 +76,18 @@ function validReviewStatusPayload_(p, requestId) {
   return true;
 }
 
+function validListPayload_(p, requestId) {
+  if (!p || typeof requestId !== 'string' || !/^[A-Za-z0-9_-]{8,128}$/.test(requestId)) return false;
+  if (typeof p.since !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(p.since)) return false;
+  var parts = p.since.split('-').map(Number); var date = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+  if (date.toISOString().slice(0, 10) !== p.since) return false;
+  return true;
+}
+
 function validRequestPayload_(action, p, requestId) {
   if (action === 'review.append') return validReviewPayload_(p, requestId);
   if (action === 'review.status') return validReviewStatusPayload_(p, requestId);
+  if (action === 'ledger.list') return validListPayload_(p, requestId);
   return validPayload_(p, requestId);
 }
 
@@ -156,6 +168,44 @@ function findLedgerRow_(sheet, expected) {
   return 0;
 }
 
+function listLedgerRows_(spreadsheetId, since) {
+  var sheet = SpreadsheetApp.openById(spreadsheetId).getSheetByName(LEDGER_SHEET);
+  if (!sheet) throw new Error('LEDGER_SHEET_NOT_FOUND');
+  var lastRow = sheet.getLastRow();
+  if (lastRow < 2) return [];
+  var values = sheet.getRange(1, 1, lastRow, 9).getValues();
+  var rows = [];
+  // Skip the header row (r === 0) and fully empty rows (e.g. the known gap at row 256).
+  for (var r = values.length - 1; r >= 1; r--) {
+    var row = values[r];
+    var isEmpty = true;
+    for (var i = 0; i < 9; i++) {
+      if (cellText_(row[i]) !== '') { isEmpty = false; break; }
+    }
+    if (isEmpty) continue;
+    // Column A is a date-typed cell: getValues() returns a midnight Date.
+    var date = row[0] instanceof Date
+      ? Utilities.formatDate(row[0], 'Asia/Shanghai', 'yyyy-MM-dd')
+      : cellText_(row[0]);
+    if (date < since) continue;
+    rows.push([
+      date,
+      cellText_(row[1]),
+      cellText_(row[2]),
+      cellText_(row[3]),
+      cellText_(row[4]),
+      cellText_(row[5]),
+      cellText_(row[6]),
+      cellText_(row[7]),
+      row[8] instanceof Date
+        ? Utilities.formatDate(row[8], 'Asia/Shanghai', 'yyyy-MM-dd HH:mm:ss')
+        : cellText_(row[8])
+    ]);
+    if (rows.length >= 500) break;
+  }
+  return rows.reverse();
+}
+
 function receiptBody_(p) {
   var prefix = '已写入记账流水：' + p.date + '｜' + p.type + '｜' + (p.amountCents / 100).toFixed(2) + ' 元｜';
   return p.type === '转账' ? prefix + p.account.trim() + ' → ' + p.counterpartyAccount.trim() + '｜' + p.content : prefix + p.content;
@@ -174,6 +224,11 @@ function doPost(e) {
       var spreadsheetId = properties.getProperty('SPREADSHEET_ID');
       if (!spreadsheetId) throw new Error('NOT_CONFIGURED');
       return output_({ ok: true, statuses: queryReviewStatuses_(spreadsheetId, request.payload.ids) });
+    }
+    if (request.action === 'ledger.list') {
+      var spreadsheetId = properties.getProperty('SPREADSHEET_ID');
+      if (!spreadsheetId) throw new Error('NOT_CONFIGURED');
+      return output_({ ok: true, rows: listLedgerRows_(spreadsheetId, request.payload.since) });
     }
     var lock = LockService.getScriptLock(); lock.waitLock(10000);
     try {

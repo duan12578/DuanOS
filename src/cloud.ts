@@ -3,6 +3,7 @@ import { safeSyncErrorCode } from './sync-errors.ts';
 
 export type CloudStatus = { ok: boolean; authenticated: boolean };
 export type ReviewStatusItem = { state: string; notionPageUrl: string; error: string };
+export type LedgerRow = [string, string, string, string, string, string, string, string, string];
 
 export async function loginOwner(password: string): Promise<void> {
   const response = await fetch('/api/auth/login', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify({ password }) });
@@ -100,6 +101,22 @@ async function requestCloudJson(request: () => Promise<Response>): Promise<Recor
     throw new Error(code);
   }
   return result;
+}
+
+export async function fetchLedgerRows(since?: string): Promise<LedgerRow[]> {
+  const query = since ? `?since=${encodeURIComponent(since)}` : '';
+  const result = await requestCloudJson(() => fetch(`/api/ledger/list${query}`, {
+    credentials: 'same-origin',
+    headers: { Accept: 'application/json' },
+  }));
+  const rows = result.rows;
+  if (!Array.isArray(rows)) throw new Error('CLOUD_RESPONSE_ERROR');
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length !== 9 || !row.every(cell => typeof cell === 'string')) {
+      throw new Error('CLOUD_RESPONSE_ERROR');
+    }
+  }
+  return rows as LedgerRow[];
 }
 
 export async function syncReviewEntry(entry: Entry): Promise<void> {

@@ -84,6 +84,36 @@ export function validate(d: Draft, now = new Date()): string | undefined {
     if (new Date(due).getTime() <= now.getTime()) return '提醒时间必须晚于现在。';
   }
 }
+export function ledgerEntryFromRow(row: readonly string[], id: string): Entry | null {
+  if (!Array.isArray(row) || row.length !== 9) return null;
+  const [date, type, , amount, account, content, , counterpartyAccount, recordedAt] = row.map(cell => (cell ?? '').trim());
+  if (!validDate(date)) return null;
+  if (type !== '支出' && type !== '收入' && type !== '转账') return null;
+  const amountCents = moneyCents(amount);
+  if (amountCents === undefined) return null;
+  if (!account || !content) return null;
+  if (isNaN(Date.parse(recordedAt))) return null;
+  const direction: LedgerDirection = type === '转账' ? 'transfer' : type === '收入' ? 'income' : 'expense';
+  if (direction === 'transfer') {
+    if (!counterpartyAccount || normalizeAccount(account) === normalizeAccount(counterpartyAccount)) return null;
+  }
+  // Sheet recordedAt is Beijing 'yyyy-MM-dd HH:mm:ss'; convert to ISO.
+  const createdAt = new Date(recordedAt.replace(' ', 'T') + '+08:00').toISOString();
+  return {
+    id,
+    kind: 'ledger',
+    text: content,
+    createdAt,
+    date,
+    amountCents,
+    account: normalizeAccount(account),
+    counterpartyAccount: direction === 'transfer' ? normalizeAccount(counterpartyAccount) : '',
+    direction,
+    done: false,
+    syncState: 'synced',
+  };
+}
+
 export function makeEntry(d: Draft, id: string, now = new Date()): Entry {
   const error = validate(d, now); if (error) throw new Error(error);
   return { id, kind: d.kind!, text: d.text.trim(), createdAt: now.toISOString(), date: d.date, done: false, syncState: 'local',

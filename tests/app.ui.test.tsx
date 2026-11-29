@@ -515,3 +515,76 @@ describe('每日复盘同步', () => {
     expect(stored).toEqual([]);
   });
 });
+
+describe('云端记账拉取', () => {
+  const rows = [
+    ['2026-11-29', '支出', '', '11', '工资卡', '拉面夜宵', '', '', '2026-11-29 22:29:18'],
+    ['2026-11-28', '支出', '餐饮', '55', '工资卡', '源麦甜千层蛋糕', '', '', '2026-11-28 16:28:24'],
+  ];
+  function mockListFetch(listBehavior: (call: number) => unknown) {
+    let listCalls = 0;
+    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/health') return { ok: true, json: async () => ({ ok: true, authenticated: true }) };
+      if (String(input).startsWith('/api/ledger/list')) {
+        listCalls++;
+        const result = listBehavior(listCalls);
+        if (result instanceof Error) throw result;
+        return { ok: true, json: async () => result };
+      }
+      return { ok: true, json: async () => ({ ok: true }) };
+    }) as jest.Mock;
+    return () => listCalls;
+  }
+  async function loginWeb() {
+    const originalOS = Platform.OS; Object.defineProperty(Platform, 'OS', { configurable: true, value: 'web' });
+    return originalOS;
+  }
+
+  test('登录后自动拉取云端记账，再手动拉取显示已是最新', async () => {
+    const originalOS = await loginWeb();
+    try {
+      mockListFetch(() => ({ ok: true, rows }));
+      render(<App />);
+      fireEvent.press(screen.getByRole('tab', { name: '工作台' }));
+      await screen.findByText('拉面夜宵');
+      expect(screen.getByText('源麦甜千层蛋糕')).toBeTruthy();
+      fireEvent.press(screen.getByRole('tab', { name: '数据' }));
+      expect(screen.getByText('¥66.00')).toBeTruthy();
+      fireEvent.press(screen.getByRole('button', { name: '同步云端记账' }));
+      await screen.findByText('已是最新');
+    } finally { Object.defineProperty(Platform, 'OS', { configurable: true, value: originalOS }); }
+  });
+
+  test('手动拉取导入云端记账并更新累计金额', async () => {
+    const originalOS = await loginWeb();
+    try {
+      const listCalls = mockListFetch(call => (call === 1 ? { ok: true, rows: [] } : { ok: true, rows }));
+      render(<App />);
+      fireEvent.press(screen.getByRole('tab', { name: '数据' }));
+      // Wait for the silent auto-pull (empty) to finish before pressing the button.
+      await waitFor(() => expect(listCalls()).toBeGreaterThanOrEqual(1));
+      await waitFor(() => expect(screen.getByRole('button', { name: '同步云端记账' })).not.toBeDisabled());
+      fireEvent.press(screen.getByRole('button', { name: '同步云端记账' }));
+      await screen.findByText('已同步 2 条云端记账');
+      expect(screen.getByText('¥66.00')).toBeTruthy();
+      fireEvent.press(screen.getByRole('tab', { name: '工作台' }));
+      expect(screen.getByText('拉面夜宵')).toBeTruthy();
+      expect(screen.getByText('源麦甜千层蛋糕')).toBeTruthy();
+    } finally { Object.defineProperty(Platform, 'OS', { configurable: true, value: originalOS }); }
+  });
+
+  test('拉取失败保留本地记录并可重试', async () => {
+    const originalOS = await loginWeb();
+    try {
+      const listCalls = mockListFetch(call => (call === 1 ? { ok: true, rows: [] } : new Error('down')));
+      render(<App />);
+      fireEvent.press(screen.getByRole('tab', { name: '数据' }));
+      await waitFor(() => expect(listCalls()).toBeGreaterThanOrEqual(1));
+      await waitFor(() => expect(screen.getByRole('button', { name: '同步云端记账' })).not.toBeDisabled());
+      fireEvent.press(screen.getByRole('button', { name: '同步云端记账' }));
+      await screen.findByText(/云端记账同步失败（CLOUD_FETCH_ERROR）/);
+      fireEvent.press(screen.getByRole('tab', { name: '工作台' }));
+      expect(screen.queryByText('拉面夜宵')).toBeNull();
+    } finally { Object.defineProperty(Platform, 'OS', { configurable: true, value: originalOS }); }
+  });
+});
