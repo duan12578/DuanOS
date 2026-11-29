@@ -68,7 +68,7 @@ test('reminder denial is explicit and does not lose the record', async () => {
 test('review saves and AI page truthfully shows disconnected providers', async () => {
   render(<App />); await openInput('每日复盘：今天读完一章书');
   fireEvent.press(screen.getByText('确认保存'));
-  await screen.findByText('每日复盘已保存到本机');
+  await screen.findByText('每日复盘已保存到本机（未连接云端，登录后可同步）');
   fireEvent.press(screen.getByRole('tab', { name: 'AI' }));
   expect(screen.getByText(/当前使用本地模式/)).toBeTruthy();
   fireEvent.press(screen.getByRole('tab', { name: '工作台' }));
@@ -85,7 +85,7 @@ test('owner login changes cloud status without exposing a bridge secret', async 
   try {
     render(<App />); fireEvent.press(screen.getByRole('tab', { name: 'AI' }));
     await screen.findByLabelText('Owner 登录口令'); fireEvent.changeText(screen.getByLabelText('Owner 登录口令'), 'private-passphrase'); fireEvent.press(screen.getByText('登录并启用云同步'));
-    await screen.findByText('Owner Session 已登录。记账可经私有 Apps Script 桥接同步到 Google Sheets 并发送 Gmail 回执。');
+    await screen.findByText('Owner Session 已登录。记账可经私有桥接同步到 Google Sheets 并发送回执；每日复盘可发送到云端收件箱，由 AI 整理后写入 Notion。');
     expect(screen.queryByText(/APPS_SCRIPT_SHARED_SECRET/)).toBeNull();
   } finally { Object.defineProperty(Platform, 'OS', { configurable: true, value: originalOS }); }
 });
@@ -465,7 +465,7 @@ describe('每日复盘同步', () => {
     expect(screen.getByText('整理失败（MODEL_TIMEOUT）')).toBeTruthy();
 
     fireEvent.press(screen.getByText('重试'));
-    await waitFor(() => expect(screen.getByText('已整理进 Notion')).toBeTruthy());
+    await waitFor(() => expect(screen.getAllByText('已整理进 Notion').length).toBeGreaterThan(0));
 
     fireEvent.press(screen.getByText('在 Notion 查看'));
     await waitFor(() => expect(openedUrl).toBe('https://www.notion.so/2026-11-29-daily-review'));
