@@ -26,3 +26,8 @@ export const receiptPendingMessage = '表格已同步，回执邮件待重试';
 export function syncErrorLabel(value: unknown): string {
   return value === receiptPendingMessage ? `同步失败 · ${receiptPendingMessage}` : `同步失败（${safeSyncErrorCode(value)}）`;
 }
+
+export function reviewErrorLabel(value: unknown): string {
+  const detail = typeof value === 'string' ? value.trim() : '';
+  return detail ? `整理失败（${detail}）` : '整理失败';
+}

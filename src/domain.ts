@@ -4,7 +4,8 @@ export type LedgerDirection = 'expense' | 'income' | 'transfer';
 export const labels: Record<Kind, string> = { ledger: '记账', todo: '待办', reminder: '定时提醒', review: '每日复盘' };
 export type Draft = { kind: Kind | null; text: string; amount: string; account: string; counterpartyAccount: string; direction: LedgerDirection; time: string; date: string };
 export type SyncState = 'local' | 'syncing' | 'synced' | 'error';
-export type Entry = { id: string; kind: Kind; text: string; createdAt: string; date: string; amountCents?: number; account?: string; counterpartyAccount?: string; direction?: LedgerDirection; dueAt?: string; done: boolean; notificationId?: string; notificationState?: 'scheduled' | 'unavailable' | 'cancelled'; syncState: SyncState; syncError?: string };
+export type ReviewState = 'pending_ai' | 'organized' | 'ai_error';
+export type Entry = { id: string; kind: Kind; text: string; createdAt: string; date: string; amountCents?: number; account?: string; counterpartyAccount?: string; direction?: LedgerDirection; dueAt?: string; done: boolean; notificationId?: string; notificationState?: 'scheduled' | 'unavailable' | 'cancelled'; syncState: SyncState; syncError?: string; reviewState?: ReviewState; notionPageUrl?: string; reviewError?: string };
 
 const ACCOUNT_PATTERN = /微信零钱|微信钱包|微信支付|工资卡|信用卡|支付宝|银行卡|现金|微信/g;
 
@@ -14,6 +15,7 @@ export function normalizeAccount(value: string): string {
 }
 
 export function beijingDate(now = new Date()): string { return new Date(now.getTime() + 8 * 3600000).toISOString().slice(0, 10); }
+export function reviewDate(now = new Date()): string { return new Date(now.getTime() + 4 * 3600000).toISOString().slice(0, 10); }
 export function validDate(date: string): boolean {
   return /^\d{4}-\d{2}-\d{2}$/.test(date) && Number.isFinite(Date.parse(date)) && new Date(date).toISOString().slice(0, 10) === date;
 }
@@ -41,7 +43,7 @@ export function recognize(text: string, now = new Date()): Draft {
   const transfer = accounts.length >= 2 && (/转入|转出|转到|转至|转账(?:到|至)?/.test(source) || /从.+(?:到|至).+/.test(source));
   const account = accounts[0] ?? '';
   const counterpartyAccount = transfer ? accounts[1] ?? '' : '';
-  let date = beijingDate(now);
+  let date = kind === 'review' ? reviewDate(now) : beijingDate(now);
   if (/昨天/.test(source)) date = beijingDate(new Date(now.getTime() - 86400000));
   const explicit = source.match(/\d{4}-\d{2}-\d{2}/)?.[0];
   if (explicit) date = explicit;
@@ -97,7 +99,7 @@ export function totals(entries: Entry[], date?: string) {
 export function decodeEntries(raw: string | null): Entry[] {
   if (!raw) return [];
   const value: unknown = JSON.parse(raw);
-  if (!Array.isArray(value) || !value.every(e => e && typeof e.id === 'string' && kinds.includes(e.kind) && typeof e.text === 'string' && typeof e.done === 'boolean' && validDate(e.date) && typeof e.createdAt === 'string' && Number.isFinite(Date.parse(e.createdAt)) && (e.syncState === undefined || ['local', 'syncing', 'synced', 'error'].includes(e.syncState)) && (e.kind !== 'ledger' || (Number.isSafeInteger(e.amountCents) && e.amountCents > 0 && typeof e.account === 'string' && ['income', 'expense', 'transfer'].includes(e.direction) && (e.direction !== 'transfer' || (e.account.trim() && typeof e.counterpartyAccount === 'string' && e.counterpartyAccount.trim() && normalizeAccount(e.account) !== normalizeAccount(e.counterpartyAccount))))) && (e.kind !== 'reminder' || (typeof e.dueAt === 'string' && Number.isFinite(Date.parse(e.dueAt)))))) throw new Error('本地数据格式异常，已停止写入以保护原始数据。');
+  if (!Array.isArray(value) || !value.every(e => e && typeof e.id === 'string' && kinds.includes(e.kind) && typeof e.text === 'string' && typeof e.done === 'boolean' && validDate(e.date) && typeof e.createdAt === 'string' && Number.isFinite(Date.parse(e.createdAt)) && (e.syncState === undefined || ['local', 'syncing', 'synced', 'error'].includes(e.syncState)) && (e.reviewState === undefined || ['pending_ai', 'organized', 'ai_error'].includes(e.reviewState)) && (e.notionPageUrl === undefined || typeof e.notionPageUrl === 'string') && (e.reviewError === undefined || typeof e.reviewError === 'string') && (e.kind !== 'ledger' || (Number.isSafeInteger(e.amountCents) && e.amountCents > 0 && typeof e.account === 'string' && ['income', 'expense', 'transfer'].includes(e.direction) && (e.direction !== 'transfer' || (e.account.trim() && typeof e.counterpartyAccount === 'string' && e.counterpartyAccount.trim() && normalizeAccount(e.account) !== normalizeAccount(e.counterpartyAccount))))) && (e.kind !== 'reminder' || (typeof e.dueAt === 'string' && Number.isFinite(Date.parse(e.dueAt)))))) throw new Error('本地数据格式异常，已停止写入以保护原始数据。');
   if (new Set(value.map(e => e.id)).size !== value.length) throw new Error('本地记录编号重复，已停止写入。');
   return value.map(e => ({ ...e, syncState: e.syncState ?? 'local' }));
 }
