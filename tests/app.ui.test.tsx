@@ -5,7 +5,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import App from '../App';
 import { cancel, schedule } from '../src/notifications';
 import { makeEntry, recognize } from '../src/domain';
-import { cloudErrorCodes, bridgeErrorCodes } from '../src/sync-errors';
+import { bridgeErrorCodes, cloudErrorCodes, receiptPendingMessage } from '../src/sync-errors';
 
 beforeEach(async () => { await AsyncStorage.clear(); jest.clearAllMocks(); global.fetch = jest.fn(async () => ({ ok: true, json: async () => ({ ok: true, authenticated: false }) })) as jest.Mock; });
 async function openInput(text: string) {
@@ -202,6 +202,75 @@ test('a failed void keeps the synced entry and reports the safe code', async () 
   await AsyncStorage.setItem('duanos:entries:v1', JSON.stringify([entry]));
   global.fetch = jest.fn(async (input: RequestInfo | URL) => {
     if (String(input) === '/api/health') return { ok: true, json: async () => ({ ok: true, authenticated: true }) };
+    return { ok: false, json: async () => ({ ok: false, error: 'BRIDGE_REMOTE_ERROR' }) };
+  }) as jest.Mock;
+  const confirmSpy = jest.spyOn(window, 'confirm').mockReturnValue(true);
+  try {
+    render(<App />);
+    fireEvent.press(screen.getByRole('tab', { name: '工作台' }));
+    await screen.findByText('云端已连接');
+    fireEvent.press(await screen.findByText('删除'));
+    await screen.findByText('撤销失败（BRIDGE_REMOTE_ERROR），表格中的记录未清除，本地记录已保留');
+    const stored = JSON.parse((await AsyncStorage.getItem('duanos:entries:v1'))!);
+    expect(stored).toHaveLength(1);
+    expect(stored[0].id).toBe(entry.id);
+  } finally { Object.defineProperty(Platform, 'OS', { configurable: true, value: originalOS }); confirmSpy.mockRestore(); }
+});
+
+test('receipt-pending ledger entry triggers void on delete and skips duplicate sync', async () => {
+  const originalOS = Platform.OS; Object.defineProperty(Platform, 'OS', { configurable: true, value: 'web' });
+  const entry = { ...makeEntry(recognize('微信支付午饭25元'), 'existing-receipt-pending-123'), syncState: 'error' as const, syncError: receiptPendingMessage };
+  await AsyncStorage.setItem('duanos:entries:v1', JSON.stringify([entry]));
+  const ledgerCalls: unknown[] = [];
+  const voidCalls: unknown[] = [];
+  global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input) === '/api/health') return { ok: true, json: async () => ({ ok: true, authenticated: true }) };
+    if (String(input) === '/api/ledger') { ledgerCalls.push(JSON.parse(String(init?.body))); return { ok: true, json: async () => ({ ok: true, receiptSent: true }) }; }
+    expect(String(input)).toBe('/api/ledger/void');
+    voidCalls.push(JSON.parse(String(init?.body)));
+    return { ok: true, json: async () => ({ ok: true, voided: true }) };
+  }) as jest.Mock;
+  const confirmSpy = jest.spyOn(window, 'confirm').mockReturnValue(true);
+  try {
+    render(<App />);
+    fireEvent.press(screen.getByRole('tab', { name: '工作台' }));
+    fireEvent.press(await screen.findByText('重试同步'));
+    expect(ledgerCalls).toHaveLength(0);
+    fireEvent.press(await screen.findByText('删除'));
+    await screen.findByText('已撤销，表格中的记录已清除');
+    expect(voidCalls).toHaveLength(1);
+    expect(voidCalls[0]).toMatchObject({ id: entry.id });
+    expect(confirmSpy).toHaveBeenCalledWith('确定删除这条记录？表格中的记录也会清除。');
+    expect(await AsyncStorage.getItem('duanos:entries:v1')).toBe('[]');
+  } finally { Object.defineProperty(Platform, 'OS', { configurable: true, value: originalOS }); confirmSpy.mockRestore(); }
+});
+
+test('deleting a synced ledger entry while logged out warns and lets the user choose', async () => {
+  const originalOS = Platform.OS; Object.defineProperty(Platform, 'OS', { configurable: true, value: 'web' });
+  const entry = { ...makeEntry(recognize('微信支付午饭25元'), 'existing-logged-out-123'), syncState: 'synced' as const };
+  await AsyncStorage.setItem('duanos:entries:v1', JSON.stringify([entry]));
+  const confirmSpy = jest.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true);
+  try {
+    render(<App />);
+    await waitFor(() => expect(screen.getByLabelText('统一输入入口')).not.toBeDisabled());
+    fireEvent.press(screen.getByRole('tab', { name: '工作台' }));
+    fireEvent.press(await screen.findByText('删除'));
+    expect(confirmSpy).toHaveBeenCalledWith('未连接云端，本次仅删除本地记录、不会清除表格。确定删除吗？');
+    expect(JSON.parse((await AsyncStorage.getItem('duanos:entries:v1'))!)).toHaveLength(1);
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    fireEvent.press(await screen.findByText('删除'));
+    await screen.findByText('已仅删除本地记录，表格中的记录未清除');
+    expect(await AsyncStorage.getItem('duanos:entries:v1')).toBe('[]');
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+  } finally { Object.defineProperty(Platform, 'OS', { configurable: true, value: originalOS }); confirmSpy.mockRestore(); }
+});
+
+test('BRIDGE_REMOTE_NOT_FOUND prompts and requires secondary confirmation to delete locally', async () => {
+  const originalOS = Platform.OS; Object.defineProperty(Platform, 'OS', { configurable: true, value: 'web' });
+  const entry = { ...makeEntry(recognize('微信支付午饭25元'), 'existing-missing-123'), syncState: 'synced' as const };
+  await AsyncStorage.setItem('duanos:entries:v1', JSON.stringify([entry]));
+  global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+    if (String(input) === '/api/health') return { ok: true, json: async () => ({ ok: true, authenticated: true }) };
     return { ok: false, json: async () => ({ ok: false, error: 'BRIDGE_REMOTE_NOT_FOUND' }) };
   }) as jest.Mock;
   const confirmSpy = jest.spyOn(window, 'confirm').mockReturnValue(true);
@@ -210,9 +279,28 @@ test('a failed void keeps the synced entry and reports the safe code', async () 
     fireEvent.press(screen.getByRole('tab', { name: '工作台' }));
     await screen.findByText('云端已连接');
     fireEvent.press(await screen.findByText('删除'));
-    await screen.findByText('撤销失败（BRIDGE_REMOTE_NOT_FOUND），表格中的记录未清除，本地记录已保留');
-    const stored = JSON.parse((await AsyncStorage.getItem('duanos:entries:v1'))!);
-    expect(stored).toHaveLength(1);
-    expect(stored[0].id).toBe(entry.id);
+    await screen.findByText('表格中未找到对应记录（可能已被手动修改或删除）');
+    expect(screen.getByText('仅删除本地记录')).toBeTruthy();
+    expect(JSON.parse((await AsyncStorage.getItem('duanos:entries:v1'))!)).toHaveLength(1);
+    fireEvent.press(screen.getByText('取消'));
+    expect(screen.queryByText('仅删除本地记录')).toBeNull();
+    expect(JSON.parse((await AsyncStorage.getItem('duanos:entries:v1'))!)).toHaveLength(1);
+    fireEvent.press(await screen.findByText('删除'));
+    await screen.findByText('表格中未找到对应记录（可能已被手动修改或删除）');
+    fireEvent.press(screen.getByText('仅删除本地记录'));
+    await screen.findByText('已仅删除本地记录');
+    expect(await AsyncStorage.getItem('duanos:entries:v1')).toBe('[]');
   } finally { Object.defineProperty(Platform, 'OS', { configurable: true, value: originalOS }); confirmSpy.mockRestore(); }
+});
+
+test('persist failure during mutation reports generic retry without notification guidance', async () => {
+  const entry = makeEntry(recognize('待办：买牛奶，不需要提醒'), 'existing-todo-123');
+  await AsyncStorage.setItem('duanos:entries:v1', JSON.stringify([entry]));
+  render(<App />);
+  await waitFor(() => expect(screen.getByLabelText('统一输入入口')).not.toBeDisabled());
+  fireEvent.press(screen.getByRole('tab', { name: '工作台' }));
+  jest.mocked(AsyncStorage.setItem).mockRejectedValueOnce(new Error('disk full'));
+  fireEvent.press(await screen.findByText('标记完成'));
+  await screen.findByText('操作未完成，请重试。');
+  expect(screen.queryByText(/通知/)).toBeNull();
 });

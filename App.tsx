@@ -18,6 +18,7 @@ const icons: Record<Kind, Icon> = { ledger: 'wallet-outline', todo: 'checkbox-ou
 const examples: Record<Kind, string> = { ledger: '微信支付午饭 25 元', todo: '待办：明天拿快递，不需要提醒', reminder: '明天晚上8点提醒我背英语单词', review: '每日复盘：今天完成了什么，有哪些收获？' };
 const cash = (cents: number) => (cents / 100).toFixed(2);
 const timeLabel = (value: string) => new Date(value).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+const isSheetSynced = (entry: Entry) => entry.kind === 'ledger' && (entry.syncState === 'synced' || (entry.syncState === 'error' && entry.syncError === receiptPendingMessage));
 function Button({ title, onPress, secondary = false, disabled = false }: { title: string; onPress: () => void; secondary?: boolean; disabled?: boolean }) {
   return <Pressable accessibilityRole="button" disabled={disabled} onPress={onPress} style={[s.button, secondary && s.secondary, disabled && { opacity: .45 }]}><Text style={[s.buttonText, secondary && { color: C.accent }]}>{title}</Text></Pressable>;
 }
@@ -31,6 +32,7 @@ function DuanOS() {
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState('');
   const [message, setMessage] = useState('');
+  const [pendingLocalDelete, setPendingLocalDelete] = useState<Entry | null>(null);
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
   const [open, setOpen] = useState(false);
@@ -46,19 +48,19 @@ function DuanOS() {
   const ownerLogin = async () => {
     if (!ownerPassword || authBusy) return;
     setAuthBusy(true);
-    try { await loginOwner(ownerPassword); setOwnerPassword(''); setCloud(await fetchCloudStatus()); setMessage('云端已连接'); }
+    try { await loginOwner(ownerPassword); setOwnerPassword(''); setPendingLocalDelete(null); setCloud(await fetchCloudStatus()); setMessage('云端已连接'); }
     catch (failure) { setMessage(failure instanceof Error && failure.message === 'LOGIN_TEMPORARILY_LOCKED' ? '登录尝试过多，请稍后再试' : '登录失败，请检查口令'); }
     finally { setAuthBusy(false); }
   };
   const ownerLogout = async () => {
     if (authBusy) return; setAuthBusy(true);
-    try { await logoutOwner(); setCloud({ ok: true, authenticated: false }); setMessage('已退出云端，本地记录不受影响'); }
+    try { await logoutOwner(); setPendingLocalDelete(null); setCloud({ ok: true, authenticated: false }); setMessage('已退出云端，本地记录不受影响'); }
     catch { setMessage('退出失败，请稍后重试'); }
     finally { setAuthBusy(false); }
   };
   const persist = async (next: Entry[]) => { await AsyncStorage.setItem(KEY, JSON.stringify(next)); setEntries(next); };
   const syncOne = async (entry: Entry, current = entries) => {
-    if (entry.kind !== 'ledger' || entry.syncState === 'synced') return;
+    if (entry.kind !== 'ledger' || isSheetSynced(entry)) return;
     const syncing = updateSync(current, entry.id, 'syncing');
     try { await persist(syncing); }
     catch { setMessage('无法保存同步状态，本地记录保持待同步，请稍后重试'); return; }
@@ -101,13 +103,13 @@ function DuanOS() {
         await syncOne(entry, next);
       }
       if (!cloudAttempted) setMessage(notice);
-      setOpen(false); setDraft(null); setRaw('');
+      setPendingLocalDelete(null); setOpen(false); setDraft(null); setRaw('');
     } catch { setError('保存失败，内容仍保留在这里，请重试。'); }
     finally { lock.current = false; setBusy(false); }
   };
-  const mutate = async (entry: Entry, action: 'delete' | 'complete' | 'retry') => {
+  const mutate = async (entry: Entry, action: 'delete' | 'complete' | 'retry', localOnly = false) => {
     if (lock.current || !loaded) return;
-    lock.current = true; setBusy(true);
+    lock.current = true; setBusy(true); setPendingLocalDelete(null);
     try {
       if (action === 'retry') {
         if (!entry.dueAt || new Date(entry.dueAt).getTime() <= Date.now()) { setMessage('提醒已到期，请重新创建未来时间的提醒。'); return; }
@@ -117,26 +119,42 @@ function DuanOS() {
         catch (failure) { await cancel(entry.id); throw failure; }
         setMessage('通知已安排'); return;
       }
-      if (action === 'delete' && entry.kind === 'ledger' && entry.syncState === 'synced' && cloud.authenticated) {
+      const syncedLedger = isSheetSynced(entry);
+      const shouldVoidSheet = action === 'delete' && !localOnly && syncedLedger && cloud.authenticated;
+      if (shouldVoidSheet) {
         // Void the sheet row first: if the bridge cannot clear it, keep the local
         // record so the user can retry instead of losing the only trace of it.
         try { await voidLedgerEntry(entry); }
         catch (failure) {
           const code = safeSyncErrorCode(failure instanceof Error ? failure.message : undefined);
-          setMessage(`撤销失败（${code}），表格中的记录未清除，本地记录已保留`);
+          if (code === 'BRIDGE_REMOTE_NOT_FOUND') {
+            setPendingLocalDelete(entry);
+            setMessage('表格中未找到对应记录（可能已被手动修改或删除）');
+          } else {
+            setMessage(`撤销失败（${code}），表格中的记录未清除，本地记录已保留`);
+          }
           return;
         }
       }
       if (entry.kind === 'reminder') await cancel(entry.notificationId || entry.id);
       await persist(action === 'delete' ? entries.filter(e => e.id !== entry.id) : entries.map(e => e.id === entry.id ? { ...e, done: !e.done, ...(e.kind === 'reminder' ? { notificationState: 'cancelled' as const } : {}) } : e));
-      setMessage(action === 'delete' ? (entry.kind === 'ledger' && entry.syncState === 'synced' && cloud.authenticated ? '已撤销，表格中的记录已清除' : '记录已删除') : '状态已更新');
-    } catch { setMessage('操作未完成，请重试。若通知已取消，请使用“重试通知”重新安排。'); }
+      setMessage(action === 'delete'
+        ? (shouldVoidSheet ? '已撤销，表格中的记录已清除' : syncedLedger ? (localOnly ? '已仅删除本地记录' : '已仅删除本地记录，表格中的记录未清除') : '记录已删除')
+        : '状态已更新');
+    } catch { setMessage('操作未完成，请重试。'); }
     finally { lock.current = false; setBusy(false); }
   };
   const remove = (e: Entry) => {
-    const syncedLedger = e.kind === 'ledger' && e.syncState === 'synced' && cloud.authenticated;
-    if (Platform.OS === 'web') { if (window.confirm(syncedLedger ? '确定删除这条记录？表格中的记录也会清除。' : '确定删除这条记录？')) void mutate(e, 'delete'); }
-    else Alert.alert('删除记录', syncedLedger ? '这条已同步到 Google Sheets，删除后表格中的记录也会清除。' : '删除后无法撤销。', [{ text: '取消', style: 'cancel' }, { text: '删除', style: 'destructive', onPress: () => void mutate(e, 'delete') }]);
+    const syncedLedger = isSheetSynced(e);
+    const willVoidSheet = syncedLedger && cloud.authenticated;
+    const localOnlyWarning = syncedLedger && !cloud.authenticated;
+    if (Platform.OS === 'web') {
+      const prompt = willVoidSheet ? '确定删除这条记录？表格中的记录也会清除。' : localOnlyWarning ? '未连接云端，本次仅删除本地记录、不会清除表格。确定删除吗？' : '确定删除这条记录？';
+      if (window.confirm(prompt)) void mutate(e, 'delete');
+    } else {
+      const prompt = willVoidSheet ? '这条已同步到 Google Sheets，删除后表格中的记录也会清除。' : localOnlyWarning ? '未连接云端，本次仅删除本地记录、不会清除表格。' : '删除后无法撤销。';
+      Alert.alert('删除记录', prompt, [{ text: '取消', style: 'cancel' }, { text: localOnlyWarning ? '仅删除本地记录' : '删除', style: 'destructive', onPress: () => void mutate(e, 'delete') }]);
+    }
   };
   const today = beijingDate(); const summary = totals(entries, today); const all = totals(entries);
   const pending = entries.filter(e => (e.kind === 'todo' || e.kind === 'reminder') && !e.done);
@@ -160,7 +178,7 @@ function DuanOS() {
       <Text style={s.eyebrow}>PERSONAL WORKSPACE / V0.2.0</Text>
       <Text style={s.title}>{tab === '首页' ? '让生活，有条理。' : tab === '工作台' ? '把想法，变成行动。' : tab === 'AI' ? '一句话，开始整理。' : '每一步，都有记录。'}</Text>
       <Text style={s.subtitle}>{tab === '首页' ? `${today} · 只专注当下重要的事` : tab === '工作台' ? '记账、待办、提醒与复盘，集中管理' : tab === 'AI' ? '本地意图识别已就绪，无需 API Key' : '来自你的真实记录，不预填示例数据'}</Text>
-      {(message || loadError) ? <Pressable accessibilityRole="button" onPress={() => setMessage('')} style={s.notice}><Text accessibilityLiveRegion="polite" style={s.body}>{loadError || message}</Text></Pressable> : null}
+      {(message || loadError) ? <View style={s.notice}><Pressable accessibilityRole="button" onPress={() => { setMessage(''); setPendingLocalDelete(null); }}><Text accessibilityLiveRegion="polite" style={s.body}>{loadError || message}</Text></Pressable>{pendingLocalDelete ? <View style={s.row}><Button title="仅删除本地记录" disabled={busy} onPress={() => void mutate(pendingLocalDelete, 'delete', true)} /><Pressable accessibilityRole="button" disabled={busy} onPress={() => { setPendingLocalDelete(null); setMessage(''); }} style={s.smallAction}><Text style={s.link}>取消</Text></Pressable></View> : null}</View> : null}
       {!loaded && !loadError && <ActivityIndicator color={C.accent} />}
       {tab === '首页' && <>
         <View style={s.hero}><View style={s.rowBetween}><Text style={s.heroLabel}>今日概览</Text><Ionicons name="sunny-outline" color="#CBCBFF" size={25} /></View><Text style={s.heroNumber}>{pending.length}<Text style={{ fontSize: 17 }}> 件待完成</Text></Text><Text style={s.heroHint}>从一件小事开始，让今天向前一步。</Text><View style={s.heroDivider} /><View style={s.rowBetween}><View><Text style={s.heroLabel}>今日支出</Text><Text style={s.heroAmount}>¥ {cash(summary.expense)}</Text></View><View><Text style={s.heroLabel}>今日复盘</Text><Text style={s.heroAmount}>{entries.some(e => e.kind === 'review' && e.date === today) ? '已记录' : '待记录'}</Text></View></View></View>
