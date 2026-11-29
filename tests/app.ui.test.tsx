@@ -310,6 +310,10 @@ describe('每日复盘同步', () => {
   const originalFetch = globalThis.fetch;
   const originalConfirm = globalThis.confirm;
   const originalOpenURL = Linking.openURL;
+  const originalOS = Platform.OS;
+  beforeEach(() => {
+    Object.defineProperty(Platform, 'OS', { configurable: true, value: 'web' });
+  });
 
   const jsonResponse = (body: unknown, status = 200) =>
     new Response(JSON.stringify(body), {
@@ -328,6 +332,7 @@ describe('每日复盘同步', () => {
     globalThis.fetch = originalFetch;
     globalThis.confirm = originalConfirm;
     Linking.openURL = originalOpenURL;
+    Object.defineProperty(Platform, 'OS', { configurable: true, value: originalOS });
   });
 
   it('保存每日复盘后触发 POST /api/review，成功后置为 synced 与 pending_ai', async () => {
