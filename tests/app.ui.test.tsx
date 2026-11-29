@@ -1,6 +1,6 @@
 import React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react-native';
-import { Platform } from 'react-native';
+import { Linking, Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import App from '../App';
 import { cancel, schedule } from '../src/notifications';
@@ -68,7 +68,7 @@ test('reminder denial is explicit and does not lose the record', async () => {
 test('review saves and AI page truthfully shows disconnected providers', async () => {
   render(<App />); await openInput('每日复盘：今天读完一章书');
   fireEvent.press(screen.getByText('确认保存'));
-  await screen.findByText('每日复盘已保存到本机');
+  await screen.findByText('每日复盘已保存到本机（未连接云端，登录后可同步）');
   fireEvent.press(screen.getByRole('tab', { name: 'AI' }));
   expect(screen.getByText(/当前使用本地模式/)).toBeTruthy();
   fireEvent.press(screen.getByRole('tab', { name: '工作台' }));
@@ -85,7 +85,7 @@ test('owner login changes cloud status without exposing a bridge secret', async 
   try {
     render(<App />); fireEvent.press(screen.getByRole('tab', { name: 'AI' }));
     await screen.findByLabelText('Owner 登录口令'); fireEvent.changeText(screen.getByLabelText('Owner 登录口令'), 'private-passphrase'); fireEvent.press(screen.getByText('登录并启用云同步'));
-    await screen.findByText('Owner Session 已登录。记账可经私有 Apps Script 桥接同步到 Google Sheets 并发送 Gmail 回执。');
+    await screen.findByText('Owner Session 已登录。记账可经私有桥接同步到 Google Sheets 并发送回执；每日复盘可发送到云端收件箱，由 AI 整理后写入 Notion。');
     expect(screen.queryByText(/APPS_SCRIPT_SHARED_SECRET/)).toBeNull();
   } finally { Object.defineProperty(Platform, 'OS', { configurable: true, value: originalOS }); }
 });
@@ -303,4 +303,215 @@ test('persist failure during mutation reports generic retry without notification
   fireEvent.press(await screen.findByText('标记完成'));
   await screen.findByText('操作未完成，请重试。');
   expect(screen.queryByText(/通知/)).toBeNull();
+});
+
+// 需合并进现有 tests/app.ui.test.tsx；依赖该文件既有的 AsyncStorage / expo-crypto / Platform / Testing Library 设置。
+describe('每日复盘同步', () => {
+  const originalFetch = globalThis.fetch;
+  const originalConfirm = globalThis.confirm;
+  const originalOpenURL = Linking.openURL;
+  const originalOS = Platform.OS;
+  beforeEach(() => {
+    Object.defineProperty(Platform, 'OS', { configurable: true, value: 'web' });
+  });
+
+  const jsonResponse = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    });
+
+  const saveReviewThroughModal = async (content: string) => {
+    fireEvent.press(screen.getByLabelText('统一输入入口'));
+    fireEvent.changeText(screen.getByLabelText('输入内容'), content);
+    fireEvent.press(screen.getByText('识别内容'));
+    fireEvent.press(screen.getByText('确认保存'));
+  };
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    globalThis.confirm = originalConfirm;
+    Linking.openURL = originalOpenURL;
+    Object.defineProperty(Platform, 'OS', { configurable: true, value: originalOS });
+  });
+
+  it('保存每日复盘后触发 POST /api/review，成功后置为 synced 与 pending_ai', async () => {
+    const requests: Array<{ url: string; init?: RequestInit }> = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      requests.push({ url, init });
+      if (url === '/api/health') return jsonResponse({ ok: true, authenticated: true });
+      if (url === '/api/review') return jsonResponse({ ok: true });
+      throw new Error(`Unexpected fetch: ${url}`);
+    }) as typeof fetch;
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('云端已连接')).toBeTruthy());
+
+    await saveReviewThroughModal('每日复盘：今天完成了核心接口联调');
+
+    await waitFor(() => {
+      expect(screen.getByText('每日复盘已发送到云端收件箱，等待 AI 整理写入 Notion')).toBeTruthy();
+    });
+
+    const reviewReq = requests.find(r => r.url === '/api/review');
+    expect(reviewReq).toBeTruthy();
+    expect(reviewReq?.init?.method).toBe('POST');
+    const body = JSON.parse(String(reviewReq?.init?.body));
+    expect(body).toEqual({
+      id: expect.any(String),
+      date: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
+      content: '每日复盘：今天完成了核心接口联调',
+      recordedAt: expect.any(String),
+    });
+
+    fireEvent.press(screen.getByText('工作台'));
+    expect(screen.getByText('已送达收件箱 · 待 AI 整理')).toBeTruthy();
+
+    const stored = JSON.parse((await AsyncStorage.getItem('duanos:entries:v1')) || '[]');
+    expect(stored[0]).toMatchObject({
+      kind: 'review',
+      syncState: 'synced',
+      reviewState: 'pending_ai',
+    });
+  });
+
+  it('复盘同步失败时保留本地记录、显示错误码并在工作台支持重试同步', async () => {
+    let attempts = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/health') return jsonResponse({ ok: true, authenticated: true });
+      if (url === '/api/review') {
+        attempts += 1;
+        if (attempts === 1) return jsonResponse({ ok: false, error: 'BRIDGE_FETCH_ERROR' }, 502);
+        return jsonResponse({ ok: true });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    }) as typeof fetch;
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('云端已连接')).toBeTruthy());
+
+    await saveReviewThroughModal('每日复盘：网络波动测试');
+
+    await waitFor(() => {
+      expect(screen.getByText('复盘同步失败（BRIDGE_FETCH_ERROR），本地记录已保留，可在工作台重试')).toBeTruthy();
+    });
+    expect(screen.getByText('1 条待同步')).toBeTruthy();
+
+    fireEvent.press(screen.getByText('工作台'));
+    expect(screen.getByText('同步失败（BRIDGE_FETCH_ERROR）')).toBeTruthy();
+
+    fireEvent.press(screen.getByText('重试同步'));
+    await waitFor(() => {
+      expect(screen.getByText('已送达收件箱 · 待 AI 整理')).toBeTruthy();
+    });
+    expect(attempts).toBe(2);
+    expect(screen.getByText('云端已连接')).toBeTruthy();
+  });
+
+  it('启动时将卡在 syncing 的条目复位为 error，并支持状态刷新与查看 Notion', async () => {
+    await AsyncStorage.setItem('duanos:entries:v1', JSON.stringify([
+      {
+        id: 'review-stuck-1',
+        kind: 'review',
+        text: '每日复盘：中途被杀掉的提交',
+        createdAt: '2026-11-29T10:00:00.000Z',
+        date: '2026-11-29',
+        done: false,
+        syncState: 'syncing',
+      },
+      {
+        id: 'review-ai-err-1',
+        kind: 'review',
+        text: '每日复盘：待刷新整理结果',
+        createdAt: '2026-11-29T09:00:00.000Z',
+        date: '2026-11-29',
+        done: false,
+        syncState: 'synced',
+        reviewState: 'ai_error',
+        reviewError: 'MODEL_TIMEOUT',
+      },
+    ]));
+
+    let openedUrl = '';
+    Linking.openURL = (async (url: string) => {
+      openedUrl = url;
+    }) as typeof Linking.openURL;
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/health') return jsonResponse({ ok: true, authenticated: true });
+      if (url === '/api/review/status?ids=review-ai-err-1') {
+        return jsonResponse({
+          ok: true,
+          statuses: {
+            'review-ai-err-1': {
+              state: 'processed',
+              notionPageUrl: 'https://www.notion.so/2026-11-29-daily-review',
+              error: '',
+            },
+          },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    }) as typeof fetch;
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('1 条待同步')).toBeTruthy());
+
+    fireEvent.press(screen.getByText('工作台'));
+    expect(screen.getByText('同步失败（CLOUD_FETCH_ERROR）')).toBeTruthy();
+    expect(screen.getByText('整理失败（MODEL_TIMEOUT）')).toBeTruthy();
+
+    fireEvent.press(screen.getByText('重试'));
+    await waitFor(() => expect(screen.getAllByText('已整理进 Notion').length).toBeGreaterThan(0));
+
+    fireEvent.press(screen.getByText('在 Notion 查看'));
+    await waitFor(() => expect(openedUrl).toBe('https://www.notion.so/2026-11-29-daily-review'));
+  });
+
+  it('删除已同步复盘仅删本地记录，不调用远程撤销并给出明确提示', async () => {
+    await AsyncStorage.setItem('duanos:entries:v1', JSON.stringify([
+      {
+        id: 'review-synced-1',
+        kind: 'review',
+        text: '每日复盘：已写入 Notion 的记录',
+        createdAt: '2026-11-29T11:00:00.000Z',
+        date: '2026-11-29',
+        done: false,
+        syncState: 'synced',
+        reviewState: 'organized',
+        notionPageUrl: 'https://www.notion.so/2026-11-29-daily-review',
+      },
+    ]));
+
+    const calledUrls: string[] = [];
+    let confirmPrompt = '';
+    globalThis.confirm = (message?: string) => {
+      confirmPrompt = message || '';
+      return true;
+    };
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      calledUrls.push(url);
+      if (url === '/api/health') return jsonResponse({ ok: true, authenticated: true });
+      throw new Error(`Unexpected fetch: ${url}`);
+    }) as typeof fetch;
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('云端已连接')).toBeTruthy());
+
+    fireEvent.press(screen.getByText('工作台'));
+    fireEvent.press(screen.getByLabelText('删除记录：每日复盘：已写入 Notion 的记录'));
+
+    expect(confirmPrompt).toContain('仅删除本地记录，Notion 中的已整理内容不受影响');
+    await waitFor(() => {
+      expect(screen.getByText('已仅删除本地记录，Notion 中的已整理内容不受影响')).toBeTruthy();
+    });
+    expect(calledUrls).not.toContain('/api/ledger/void');
+
+    const stored = JSON.parse((await AsyncStorage.getItem('duanos:entries:v1')) || '[]');
+    expect(stored).toEqual([]);
+  });
 });

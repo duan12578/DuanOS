@@ -1,5 +1,7 @@
 const LEDGER_SHEET = '记账流水';
-const ALLOWED_ACTIONS = ['ledger.append', 'ledger.receipt', 'ledger.void'];
+const REVIEW_SHEET = '复盘收件箱';
+const REVIEW_HEADERS = ['id', 'date', 'content', 'recordedAt', 'state', 'retryCount', 'notionPageUrl', 'error', 'updatedAt'];
+const ALLOWED_ACTIONS = ['ledger.append', 'ledger.receipt', 'ledger.void', 'review.append', 'review.status'];
 const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000;
 const SAFE_ERROR_CODES = ['NOT_CONFIGURED', 'STALE_REQUEST', 'INVALID_REQUEST', 'INVALID_SIGNATURE', 'LEDGER_SHEET_NOT_FOUND', 'SHEET_NOT_WRITTEN', 'NOT_FOUND'];
 
@@ -11,12 +13,18 @@ function output_(value) {
   return ContentService.createTextOutput(JSON.stringify(value)).setMimeType(ContentService.MimeType.JSON);
 }
 
-function canonicalPayload_(p) {
+function canonicalPayload_(p, action) {
+  if (action === 'review.append') {
+    return JSON.stringify({ id: p.id, date: p.date, content: p.content, recordedAt: p.recordedAt });
+  }
+  if (action === 'review.status') {
+    return JSON.stringify({ ids: p.ids });
+  }
   return JSON.stringify({ id: p.id, date: p.date, type: p.type, category: p.category, amountCents: p.amountCents, account: p.account, content: p.content, note: p.note, counterpartyAccount: p.counterpartyAccount, recordedAt: p.recordedAt });
 }
 
 function canonicalMessage_(request) {
-  return request.timestamp + '\n' + request.requestId + '\n' + request.action + '\n' + canonicalPayload_(request.payload);
+  return request.timestamp + '\n' + request.requestId + '\n' + request.action + '\n' + canonicalPayload_(request.payload, request.action);
 }
 
 function signature_(secret, message) {
@@ -46,8 +54,75 @@ function validPayload_(p, requestId) {
   return true;
 }
 
+function validReviewPayload_(p, requestId) {
+  if (!p || p.id !== requestId || !/^[A-Za-z0-9_-]{8,128}$/.test(requestId)) return false;
+  if (typeof p.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(p.date)) return false;
+  var parts = p.date.split('-').map(Number); var date = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+  if (date.toISOString().slice(0, 10) !== p.date) return false;
+  if (typeof p.content !== 'string' || p.content.length > 4000 || p.content.trim().length === 0) return false;
+  if (typeof p.recordedAt !== 'string' || p.recordedAt.length > 4000 || isNaN(Date.parse(p.recordedAt))) return false;
+  return true;
+}
+
+function validReviewStatusPayload_(p, requestId) {
+  if (!p || typeof requestId !== 'string' || !/^[A-Za-z0-9_-]{8,128}$/.test(requestId)) return false;
+  if (!Array.isArray(p.ids) || p.ids.length > 100) return false;
+  for (var i = 0; i < p.ids.length; i++) {
+    if (typeof p.ids[i] !== 'string' || p.ids[i] === '__proto__' || !/^[A-Za-z0-9_-]{1,128}$/.test(p.ids[i])) return false;
+  }
+  return true;
+}
+
+function validRequestPayload_(action, p, requestId) {
+  if (action === 'review.append') return validReviewPayload_(p, requestId);
+  if (action === 'review.status') return validReviewStatusPayload_(p, requestId);
+  return validPayload_(p, requestId);
+}
+
 function ledgerRow_(p) {
   return [p.date, p.type, p.category, (p.amountCents / 100).toFixed(2), p.account.trim(), p.content.trim(), p.note.trim(), p.counterpartyAccount.trim(), Utilities.formatDate(new Date(p.recordedAt), 'Asia/Shanghai', 'yyyy-MM-dd HH:mm:ss')];
+}
+
+function reviewRow_(p) {
+  var now = Utilities.formatDate(new Date(), 'Asia/Shanghai', 'yyyy-MM-dd HH:mm:ss');
+  var recordedAt = Utilities.formatDate(new Date(p.recordedAt), 'Asia/Shanghai', 'yyyy-MM-dd HH:mm:ss');
+  return [p.id, p.date, p.content.trim(), recordedAt, 'pending', 0, '', '', now];
+}
+
+function ensureReviewSheet_(spreadsheet) {
+  var sheet = spreadsheet.getSheetByName(REVIEW_SHEET);
+  if (!sheet) {
+    sheet = spreadsheet.insertSheet(REVIEW_SHEET);
+    sheet.getRange(1, 1, 1, REVIEW_HEADERS.length).setValues([REVIEW_HEADERS]);
+  } else if (sheet.getLastRow() === 0) {
+    sheet.getRange(1, 1, 1, REVIEW_HEADERS.length).setValues([REVIEW_HEADERS]);
+  }
+  return sheet;
+}
+
+function queryReviewStatuses_(spreadsheetId, ids) {
+  var statuses = {};
+  for (var i = 0; i < ids.length; i++) {
+    statuses[ids[i]] = { state: 'not_found', notionPageUrl: '', error: '' };
+  }
+  if (ids.length === 0) return statuses;
+  var sheet = SpreadsheetApp.openById(spreadsheetId).getSheetByName(REVIEW_SHEET);
+  if (!sheet) return statuses;
+  var lastRow = sheet.getLastRow();
+  if (lastRow < 1) return statuses;
+  var values = sheet.getRange(1, 1, lastRow, REVIEW_HEADERS.length).getValues();
+  for (var r = 0; r < values.length; r++) {
+    var rowId = cellText_(values[r][0]);
+    if (!rowId || (r === 0 && rowId === 'id')) continue;
+    if (Object.prototype.hasOwnProperty.call(statuses, rowId)) {
+      statuses[rowId] = {
+        state: cellText_(values[r][4]),
+        notionPageUrl: cellText_(values[r][6]),
+        error: cellText_(values[r][7])
+      };
+    }
+  }
+  return statuses;
 }
 
 function cellText_(value) {
@@ -93,10 +168,26 @@ function doPost(e) {
     var secret = properties.getProperty('DUANOS_BRIDGE_SECRET');
     if (!secret || secret.length < 32) throw new Error('NOT_CONFIGURED');
     if (!Number.isFinite(request.timestamp) || Math.abs(Date.now() - request.timestamp) > MAX_CLOCK_SKEW_MS) throw new Error('STALE_REQUEST');
-    if (ALLOWED_ACTIONS.indexOf(request.action) < 0 || !validPayload_(request.payload, request.requestId)) throw new Error('INVALID_REQUEST');
+    if (ALLOWED_ACTIONS.indexOf(request.action) < 0 || !validRequestPayload_(request.action, request.payload, request.requestId)) throw new Error('INVALID_REQUEST');
     if (!constantTimeEqual_(signature_(secret, canonicalMessage_(request)), request.signature)) throw new Error('INVALID_SIGNATURE');
+    if (request.action === 'review.status') {
+      var spreadsheetId = properties.getProperty('SPREADSHEET_ID');
+      if (!spreadsheetId) throw new Error('NOT_CONFIGURED');
+      return output_({ ok: true, statuses: queryReviewStatuses_(spreadsheetId, request.payload.ids) });
+    }
     var lock = LockService.getScriptLock(); lock.waitLock(10000);
     try {
+      if (request.action === 'review.append') {
+        var reviewKey = 'review:' + request.payload.id;
+        if (properties.getProperty(reviewKey)) return output_({ ok: true, duplicate: true });
+        var spreadsheetId = properties.getProperty('SPREADSHEET_ID');
+        if (!spreadsheetId) throw new Error('NOT_CONFIGURED');
+        var sheet = ensureReviewSheet_(SpreadsheetApp.openById(spreadsheetId));
+        var targetRow = Math.max(sheet.getLastRow(), 1) + 1;
+        sheet.getRange(targetRow, 1, 1, REVIEW_HEADERS.length).setValues([reviewRow_(request.payload)]);
+        properties.setProperty(reviewKey, 'pending');
+        return output_({ ok: true, duplicate: false });
+      }
       var stateKey = 'ledger:' + request.requestId;
       var state = properties.getProperty(stateKey);
       if (request.action === 'ledger.append') {
