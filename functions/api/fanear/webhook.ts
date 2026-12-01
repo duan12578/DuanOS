@@ -197,14 +197,13 @@ export async function verifyBearerSecret(candidate: string, expected: string): P
  * - Rejects leading/trailing/multiple spaces or empty token
  */
 export function extractStrictBearerToken(headers: Headers): string | null {
-  const maybeGetAll = (headers as unknown as { getAll?: (name: string) => string[] }).getAll;
-  if (typeof maybeGetAll === 'function') {
-    const allAuth = maybeGetAll.call(headers, 'authorization');
-    if (allAuth.length > 1) {
-      return null;
-    }
-  }
-
+  // NOTE: do NOT use headers.getAll() here. In the Cloudflare Workers runtime
+  // getAll() only accepts "Set-Cookie" and throws for any other name
+  // (TypeError: getAll() can only be used with the header name "Set-Cookie"),
+  // which crashed every authenticated POST with error 1101 (found 2026-12-01
+  // via wrangler pages dev repro). Duplicate Authorization headers are still
+  // rejected: Headers.get() joins them with ", ", and the strict regex below
+  // rejects any value containing a comma or whitespace.
   const rawAuth = headers.get('Authorization');
   if (typeof rawAuth !== 'string' || rawAuth.length === 0) {
     return null;
