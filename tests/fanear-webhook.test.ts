@@ -217,6 +217,155 @@ describe('debug capture (real FanEar 400, 2026-12-01)', () => {
   });
 });
 
+describe('fanear test events and data envelope (real FanEar push, 2026-12-01)', () => {
+  const testEnvelope = {
+    action: 'created',
+    data: {
+      example: {
+        chunkID: '00000000-0000-0000-0000-000000000000',
+        end: '2026-12-01T11:26:37.285+08:00',
+        sentences: [
+          {
+            chunkID: '00000000-0000-0000-0000-000000000000',
+            end: '2026-12-01T11:25:41.285+08:00',
+            id: '00000000-0000-0000-0000-000000000000@0',
+            isMe: false,
+            speakerName: '示例说话人',
+            start: '2026-12-01T11:25:37.285+08:00',
+            text: '这是饭耳发来的测试，不是真的录音内容。',
+          },
+        ],
+        start: '2026-12-01T11:25:37.285+08:00',
+      },
+      message: '饭耳 Webhook 测试：收到这一条说明地址和请求头都能用。真的内容按 data 里这个样子发。',
+    },
+    day: '2026-12-01',
+    event: 'test',
+    id: 'test',
+    revision: '276e7fbd384eea7b',
+    schema_version: 1,
+    sent_at: '2026-12-01T11:26:37.285+08:00',
+    timeZone: 'Asia/Shanghai',
+    trigger: 'test',
+  };
+
+  it('event=test returns 200 test:true and never calls the bridge', async () => {
+    const kv = makeKV(); const env = makeEnv(kv);
+    const fetchFn = bridgeFetch();
+    const r = await handleFanearWebhook(ctx(req(testEnvelope), env), { bridgeOptions: { fetchFn } });
+    assert.equal(r.status, 200);
+    const j = await r.json();
+    assert.equal(j.test, true);
+    assert.equal(j.total, 0);
+    assert.equal(j.failed, 0);
+    assert.equal(fetchFn.calls(), 0);
+    assert.equal([...kv.store.keys()].filter((k) => k.startsWith('fanear:ver:')).length, 0);
+  });
+
+  it('trigger=test without event=test also returns 200 test:true', async () => {
+    const kv = makeKV(); const env = makeEnv(kv);
+    const fetchFn = bridgeFetch();
+    const body = { ...testEnvelope, event: 'ping', id: 'test-trigger-only' };
+    const r = await handleFanearWebhook(ctx(req(body), env), { bridgeOptions: { fetchFn } });
+    assert.equal(r.status, 200);
+    assert.equal((await r.json()).test, true);
+    assert.equal(fetchFn.calls(), 0);
+  });
+
+  it('data-wrapped conversation reaches the bridge', async () => {
+    const kv = makeKV(); const env = makeEnv(kv);
+    const fetchFn = bridgeFetch('created');
+    const body = {
+      action: 'created',
+      data: {
+        chunkID: '11111111-2222-3333-4444-555555555555',
+        end: '2026-12-01T11:26:37.285+08:00',
+        sentences: [
+          {
+            chunkID: '11111111-2222-3333-4444-555555555555',
+            end: '2026-12-01T11:25:41.285+08:00',
+            id: '11111111-2222-3333-4444-555555555555@0',
+            isMe: true,
+            speakerName: '段一',
+            start: '2026-12-01T11:25:37.285+08:00',
+            text: '今日轨道车出乘前检查制动机状态正常。',
+          },
+        ],
+        start: '2026-12-01T11:25:37.285+08:00',
+      },
+      day: '2026-12-01',
+      event: 'conversation.created',
+      id: 'evt-real-001',
+      revision: '9988aabbccddeeff',
+      schema_version: 1,
+      sent_at: '2026-12-01T11:26:37.285+08:00',
+      timeZone: 'Asia/Shanghai',
+      trigger: 'auto',
+    };
+    const r = await handleFanearWebhook(ctx(req(body), env), { bridgeOptions: { fetchFn } });
+    const j = await r.json();
+    assert.equal(r.status, 200);
+    assert.equal(j.created, 1);
+    assert.equal(j.total, 1);
+    assert.equal(fetchFn.calls(), 1);
+  });
+
+  it('data wrapping only an example object still reaches the bridge (Grok P2)', async () => {
+    const kv = makeKV(); const env = makeEnv(kv);
+    const fetchFn = bridgeFetch('created');
+    const body = {
+      action: 'created',
+      data: {
+        example: {
+          chunkID: '22222222-3333-4444-5555-666666666666',
+          end: '2026-12-01T11:26:37.285+08:00',
+          sentences: [{ chunkID: '22222222-3333-4444-5555-666666666666', id: '22222222-3333-4444-5555-666666666666@0', isMe: true, start: '2026-12-01T11:25:37.285+08:00', end: '2026-12-01T11:25:41.285+08:00', text: '示例里的真对话。' }],
+          start: '2026-12-01T11:25:37.285+08:00',
+        },
+      },
+      day: '2026-12-01',
+      event: 'conversation.created',
+      id: 'evt-example-001',
+      sent_at: '2026-12-01T11:26:37.285+08:00',
+      trigger: 'auto',
+    };
+    const r = await handleFanearWebhook(ctx(req(body), env), { bridgeOptions: { fetchFn } });
+    const j = await r.json();
+    assert.equal(r.status, 200);
+    assert.equal(j.created, 1);
+    assert.equal(fetchFn.calls(), 1);
+  });
+
+  it('conversation without envelope sent_at still gets a stable versionMs from start (Grok P2)', async () => {
+    const kv = makeKV(); const env = makeEnv(kv);
+    const bodies: string[] = [];
+    const fetchFn = (async (_input: any, init?: any) => {
+      bodies.push(String(init?.body ?? ''));
+      return new Response(JSON.stringify({ ok: true, action: 'created', created: true, updated: false, duplicate: false, row: 2, dedupeId: 'd', status: 'pending' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as any;
+    fetchFn.calls = () => bodies.length;
+    const body = {
+      action: 'created',
+      data: {
+        chunkID: '33333333-4444-5555-6666-777777777777',
+        end: '2026-12-01T11:26:37.285+08:00',
+        sentences: [{ chunkID: '33333333-4444-5555-6666-777777777777', id: '33333333-4444-5555-6666-777777777777@0', isMe: true, start: '2026-12-01T11:25:37.285+08:00', end: '2026-12-01T11:25:41.285+08:00', text: '没有 sent_at 的对话。' }],
+        start: '2026-12-01T11:25:37.285+08:00',
+      },
+      day: '2026-12-01',
+      event: 'conversation.created',
+      id: 'evt-nostamp-001',
+      trigger: 'auto',
+    };
+    const r = await handleFanearWebhook(ctx(req(body), env), { bridgeOptions: { fetchFn } });
+    const j = await r.json();
+    assert.equal(r.status, 200);
+    assert.equal(j.created, 1);
+    const forwarded = JSON.parse(bodies[0] ?? '{}');
+    assert.equal(forwarded.payload.versionMs, Date.parse('2026-12-01T11:25:37.285+08:00'));
+  });
+});
+
 describe('envelope shapes (events array, found 2026-12-01 e2e smoke test)', () => {
   it('{"events":[...]} unwraps each item as its own candidate', () => {
     const out = extractRawEvents({ events: [{ chunkId: 'c1' }, { chunkId: 'c2' }] });
