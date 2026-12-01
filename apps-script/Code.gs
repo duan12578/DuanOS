@@ -1,7 +1,43 @@
+/**
+ * DuanOS Google Apps Script Bridge - Code.gs Version 9 (rev3, based on v8)
+ * Built from v8 verbatim (GitHub main ba12d65f, 284 lines / 14084 bytes);
+ * only FanEar insertions below differ from v8.
+ *
+ * CHANGES
+ * 1. FANEAR_SHEET = '饭耳收件箱', 11 columns:
+ *    ['dedupe_id','received_at','date','event_type','chunk_id','title','summary','todos_json','raw_json','status','error']
+ * 2. ALLOWED_ACTIONS adds 'fanear.append'; validRequestPayload_ checks 13-field contract.
+ * 3. canonicalPayload_ adds 'fanear.append', 13 keys in alphabetical order to match Cloudflare canonicalFanear HMAC.
+ * 4. doPost adds 'fanear.append' (inside Lock): dedupe_id primary key, hash-first then version decision, in-place update preserving first received_at.
+ * 5. Rev3 (Grok independent review P0, 2026-12-01; Gemini Neon-high rewrite):
+ *    - Hash-derived versionMs ABANDONED. No stable timestamp -> Cloudflare sends versionMs = 0
+ *      (incomparable). Never nowMs, never any hash-derived number in a size comparison.
+ *      Hash only answers "did it change", never "which is newer".
+ *    - doPost decision, in order: (a) hash equal (both non-empty) -> unchanged, regardless of
+ *      versionMs; (b) either versionMs == 0 or old version missing (-1) -> skip comparison,
+ *      accept incoming (last-arrival wins), write back new hash + versionMs;
+ *      (c) both versionMs > 0 -> new <= old returns unchanged (no write), new > old updates.
+ *    - Legacy rows without 'fanear:hash:<dedupeId>': backfill old payloadHash from raw_json
+ *      (fanearRowPayloadHash_) inside the Lock; if it cannot be recovered, old hash stays
+ *      unknown and the incoming hash is NEVER used as the old hash.
+ *    - fanearOldVersionMs_ reads only PropertiesService 'fanear:ver:<dedupeId>'; rawJson never
+ *      participates in version comparison.
+ *    - done -> pending keeps downgradedFromDone; downstream Notion MUST upsert by dedupeId
+ *      (never create a new page per Sheets update), otherwise downgrades and versionMs == 0
+ *      updates will duplicate pages in Notion.
+ * 6. todosJson missing counts as "[]" for HMAC and storage; header mismatch throws SHEET_NOT_WRITTEN;
+ *    formula-injection guard prefixes ' for values starting = + - @; done -> pending flags downgradedFromDone.
+ *
+ * UNRESOLVED (needs real phone push): real eventType values; whether chunkId is globally unique;
+ * whether chunkId stays stable after re-send / edit.
+ */
+
 const LEDGER_SHEET = '记账流水';
 const REVIEW_SHEET = '复盘收件箱';
 const REVIEW_HEADERS = ['id', 'date', 'content', 'recordedAt', 'state', 'retryCount', 'notionPageUrl', 'error', 'updatedAt'];
-const ALLOWED_ACTIONS = ['ledger.append', 'ledger.receipt', 'ledger.void', 'ledger.list', 'review.append', 'review.status'];
+const FANEAR_SHEET = '饭耳收件箱';
+const FANEAR_HEADERS = ['dedupe_id', 'received_at', 'date', 'event_type', 'chunk_id', 'title', 'summary', 'todos_json', 'raw_json', 'status', 'error'];
+const ALLOWED_ACTIONS = ['ledger.append', 'ledger.receipt', 'ledger.void', 'ledger.list', 'review.append', 'review.status', 'fanear.append'];
 const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000;
 const SAFE_ERROR_CODES = ['NOT_CONFIGURED', 'STALE_REQUEST', 'INVALID_REQUEST', 'INVALID_SIGNATURE', 'LEDGER_SHEET_NOT_FOUND', 'SHEET_NOT_WRITTEN', 'NOT_FOUND'];
 
@@ -22,6 +58,24 @@ function canonicalPayload_(p, action) {
   }
   if (action === 'ledger.list') {
     return JSON.stringify({ since: p.since });
+  }
+  if (action === 'fanear.append') {
+    var todosJson = p.todosJson === undefined ? '[]' : p.todosJson;
+    return JSON.stringify({
+      chunkId: p.chunkId,
+      date: p.date,
+      dedupeId: p.dedupeId,
+      error: p.error,
+      eventType: p.eventType,
+      payloadHash: p.payloadHash,
+      rawJson: p.rawJson,
+      receivedAt: p.receivedAt,
+      status: p.status,
+      summary: p.summary,
+      title: p.title,
+      todosJson: todosJson,
+      versionMs: p.versionMs
+    });
   }
   return JSON.stringify({ id: p.id, date: p.date, type: p.type, category: p.category, amountCents: p.amountCents, account: p.account, content: p.content, note: p.note, counterpartyAccount: p.counterpartyAccount, recordedAt: p.recordedAt });
 }
@@ -84,10 +138,29 @@ function validListPayload_(p, requestId) {
   return true;
 }
 
+function validFanearPayload_(p, requestId) {
+  if (!p || typeof p !== 'object' || Array.isArray(p)) return false;
+  if (typeof requestId !== 'string' || !/^[A-Za-z0-9_-]{8,128}$/.test(requestId)) return false;
+  if (typeof p.dedupeId !== 'string' || !/^[A-Za-z0-9_-]{8,128}$/.test(p.dedupeId)) return false;
+  if (typeof p.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(p.date)) return false;
+  var parts = p.date.split('-').map(Number);
+  var date = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+  if (date.toISOString().slice(0, 10) !== p.date) return false;
+  if (['pending', 'pending_updated', 'done', 'error'].indexOf(p.status) < 0) return false;
+  if (!Number.isInteger(p.versionMs) || p.versionMs < 0) return false;
+  var requiredStrings = ['chunkId', 'error', 'eventType', 'payloadHash', 'rawJson', 'receivedAt', 'summary', 'title'];
+  for (var i = 0; i < requiredStrings.length; i++) {
+    if (typeof p[requiredStrings[i]] !== 'string') return false;
+  }
+  if (p.todosJson !== undefined && typeof p.todosJson !== 'string') return false;
+  return true;
+}
+
 function validRequestPayload_(action, p, requestId) {
   if (action === 'review.append') return validReviewPayload_(p, requestId);
   if (action === 'review.status') return validReviewStatusPayload_(p, requestId);
   if (action === 'ledger.list') return validListPayload_(p, requestId);
+  if (action === 'fanear.append') return validFanearPayload_(p, requestId);
   return validPayload_(p, requestId);
 }
 
@@ -99,6 +172,98 @@ function reviewRow_(p) {
   var now = Utilities.formatDate(new Date(), 'Asia/Shanghai', 'yyyy-MM-dd HH:mm:ss');
   var recordedAt = Utilities.formatDate(new Date(p.recordedAt), 'Asia/Shanghai', 'yyyy-MM-dd HH:mm:ss');
   return [p.id, p.date, p.content.trim(), recordedAt, 'pending', 0, '', '', now];
+}
+
+function fanearSafeText_(value) {
+  var text = value === null || value === undefined ? '' : String(value);
+  if (/^[=+\-@]/.test(text)) return "'" + text;
+  return text;
+}
+
+function fanearRow_(p, receivedAt) {
+  var todosJson = p.todosJson === undefined ? '[]' : String(p.todosJson);
+  var firstReceivedAt = receivedAt === null || receivedAt === undefined ? String(p.receivedAt) : String(receivedAt);
+  return [
+    String(p.dedupeId),
+    firstReceivedAt,
+    String(p.date),
+    String(p.eventType),
+    String(p.chunkId),
+    fanearSafeText_(p.title),
+    fanearSafeText_(p.summary),
+    fanearSafeText_(todosJson),
+    fanearSafeText_(p.rawJson),
+    String(p.status),
+    fanearSafeText_(p.error)
+  ];
+}
+
+function ensureFanearSheet_(spreadsheet) {
+  var sheet = spreadsheet.getSheetByName(FANEAR_SHEET);
+  if (!sheet) {
+    sheet = spreadsheet.insertSheet(FANEAR_SHEET);
+    sheet.getRange(1, 1, 1, FANEAR_HEADERS.length).setValues([FANEAR_HEADERS]);
+    return sheet;
+  }
+  if (sheet.getLastRow() === 0) {
+    sheet.getRange(1, 1, 1, FANEAR_HEADERS.length).setValues([FANEAR_HEADERS]);
+    return sheet;
+  }
+  var headers = sheet.getRange(1, 1, 1, FANEAR_HEADERS.length).getValues()[0];
+  for (var i = 0; i < FANEAR_HEADERS.length; i++) {
+    if (cellText_(headers[i]) !== FANEAR_HEADERS[i]) {
+      throw new Error('SHEET_NOT_WRITTEN');
+    }
+  }
+  return sheet;
+}
+
+function findFanearRow_(sheet, dedupeId, cachedRow) {
+  var lastRow = sheet.getLastRow();
+  if (lastRow < 2) return null;
+  var parsedCache = parseInt(cachedRow, 10);
+  if (Number.isInteger(parsedCache) && parsedCache >= 2 && parsedCache <= lastRow) {
+    var cachedValues = sheet.getRange(parsedCache, 1, 1, FANEAR_HEADERS.length).getValues()[0];
+    if (cellText_(cachedValues[0]) === dedupeId) {
+      return { row: parsedCache, values: cachedValues };
+    }
+  }
+  var values = sheet.getRange(2, 1, lastRow - 1, FANEAR_HEADERS.length).getValues();
+  for (var r = values.length - 1; r >= 0; r--) {
+    if (cellText_(values[r][0]) === dedupeId) {
+      return { row: r + 2, values: values[r] };
+    }
+  }
+  return null;
+}
+
+function fanearRowPayloadHash_(rowValues) {
+  // Only for legacy rows without 'fanear:hash:<dedupeId>': try to recover the old
+  // payloadHash from column 9 (raw_json, index 8). Returns '' when it cannot be
+  // recovered (e.g. raw_json was truncated); the caller must then treat the old
+  // hash as unknown and NEVER use the incoming hash as the old hash.
+  // This never parses versionMs: version comparison reads only
+  // PropertiesService 'fanear:ver:<dedupeId>'.
+  if (!rowValues || rowValues.length < 9) return '';
+  var rawText = cellText_(rowValues[8]);
+  if (!rawText) return '';
+  try {
+    var parsed = JSON.parse(rawText);
+    if (parsed && typeof parsed.payloadHash === 'string' && parsed.payloadHash !== '') {
+      return parsed.payloadHash;
+    }
+  } catch (ignore) {}
+  return '';
+}
+
+function fanearOldVersionMs_(properties, verKey) {
+  // Version comparison reads only PropertiesService 'fanear:ver:<dedupeId>'; rawJson never participates.
+  var stored = properties.getProperty(verKey);
+  if (stored !== null && stored !== '') {
+    var parsed = Number(stored);
+    if (Number.isInteger(parsed) && parsed >= 0) return parsed;
+  }
+  return -1;
 }
 
 function ensureReviewSheet_(spreadsheet) {
@@ -242,6 +407,108 @@ function doPost(e) {
         sheet.getRange(targetRow, 1, 1, REVIEW_HEADERS.length).setValues([reviewRow_(request.payload)]);
         properties.setProperty(reviewKey, 'pending');
         return output_({ ok: true, duplicate: false });
+      }
+      if (request.action === 'fanear.append') {
+        var spreadsheetId = properties.getProperty('SPREADSHEET_ID');
+        if (!spreadsheetId) throw new Error('NOT_CONFIGURED');
+        var sheet = ensureFanearSheet_(SpreadsheetApp.openById(spreadsheetId));
+        var p = request.payload;
+        var rowKey = 'fanear:' + p.dedupeId;
+        var verKey = 'fanear:ver:' + p.dedupeId;
+        var hashKey = 'fanear:hash:' + p.dedupeId;
+        var incomingHash = typeof p.payloadHash === 'string' && p.payloadHash !== '' ? p.payloadHash : '';
+        var existing = findFanearRow_(sheet, p.dedupeId, properties.getProperty(rowKey));
+        if (!existing) {
+          var targetRow = Math.max(sheet.getLastRow(), 1) + 1;
+          try {
+            sheet.getRange(targetRow, 1, 1, FANEAR_HEADERS.length).setValues([fanearRow_(p, p.receivedAt)]);
+          } catch (writeErr) {
+            throw new Error('SHEET_NOT_WRITTEN');
+          }
+          properties.setProperty(rowKey, String(targetRow));
+          properties.setProperty(verKey, String(p.versionMs));
+          if (incomingHash !== '') {
+            properties.setProperty(hashKey, incomingHash);
+          }
+          return output_({
+            ok: true,
+            action: 'created',
+            created: true,
+            updated: false,
+            duplicate: false,
+            row: targetRow,
+            dedupeId: p.dedupeId,
+            status: p.status
+          });
+        }
+        var oldStatus = cellText_(existing.values[9]);
+        var oldHash = properties.getProperty(hashKey);
+        if (oldHash === null || oldHash === '') {
+          var backfilledHash = fanearRowPayloadHash_(existing.values);
+          if (backfilledHash !== '') {
+            properties.setProperty(hashKey, backfilledHash);
+            oldHash = backfilledHash;
+          }
+        }
+        // (a) Hash equal (both non-empty) -> unchanged, regardless of versionMs.
+        if (incomingHash !== '' && oldHash !== null && oldHash !== '' && incomingHash === oldHash) {
+          properties.setProperty(rowKey, String(existing.row));
+          return output_({
+            ok: true,
+            action: 'unchanged',
+            created: false,
+            updated: false,
+            duplicate: true,
+            row: existing.row,
+            dedupeId: p.dedupeId,
+            status: oldStatus
+          });
+        }
+        // (b)/(c) Compare versions only when both are > 0. Either side 0 or old
+        // version missing (-1) means incomparable: accept incoming (last-arrival wins).
+        var oldVersionMs = fanearOldVersionMs_(properties, verKey);
+        if (p.versionMs > 0 && oldVersionMs > 0 && p.versionMs <= oldVersionMs) {
+          properties.setProperty(rowKey, String(existing.row));
+          return output_({
+            ok: true,
+            action: 'unchanged',
+            created: false,
+            updated: false,
+            duplicate: true,
+            row: existing.row,
+            dedupeId: p.dedupeId,
+            status: oldStatus
+          });
+        }
+        var preservedReceivedAt = cellText_(existing.values[1]) || String(p.receivedAt);
+        try {
+          sheet.getRange(existing.row, 1, 1, FANEAR_HEADERS.length).setValues([fanearRow_(p, preservedReceivedAt)]);
+        } catch (updateErr) {
+          throw new Error('SHEET_NOT_WRITTEN');
+        }
+        properties.setProperty(rowKey, String(existing.row));
+        properties.setProperty(verKey, String(p.versionMs));
+        if (incomingHash !== '') {
+          properties.setProperty(hashKey, incomingHash);
+        } else {
+          properties.deleteProperty(hashKey);
+        }
+        var downgradedFromDone = oldStatus === 'done' && p.status === 'pending';
+        var responseBody = {
+          ok: true,
+          action: 'updated',
+          created: false,
+          updated: true,
+          duplicate: false,
+          row: existing.row,
+          dedupeId: p.dedupeId,
+          status: p.status
+        };
+        if (downgradedFromDone) {
+          responseBody.downgradedFromDone = true;
+          responseBody.note = 'done 行被重发打回 pending，下游 Notion 可能重复建页';
+        }
+        return output_(responseBody);
       }
       var stateKey = 'ledger:' + request.requestId;
       var state = properties.getProperty(stateKey);
