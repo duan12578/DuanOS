@@ -514,6 +514,11 @@ function extractMonotonicVersion(
     'pushedAt',
     'pushed_at',
     'timestamp',
+    // A real conversation's authoritative times are start/end (Grok P2,
+    // 2026-12-01): use them as a last resort before versionMs = 0, so a push
+    // missing the envelope sent_at still keeps a stable timestamp.
+    'start',
+    'end',
   ];
 
   for (const key of eventVersionKeys) {
@@ -524,7 +529,7 @@ function extractMonotonicVersion(
   }
 
   if (envelope) {
-    for (const key of ['updatedAt', 'updated_at', 'sentAt', 'sent_at', 'pushedAt', 'timestamp']) {
+    for (const key of ['updatedAt', 'updated_at', 'sentAt', 'sent_at', 'pushedAt', 'timestamp', 'start', 'end']) {
       const parsed = parseTimestampMs(envelope[key]);
       if (parsed !== null && parsed > 0) {
         return { versionMs: parsed, versionNum, hasExplicitVersion: true, incomparable: false };
@@ -620,6 +625,90 @@ export async function computeDedupeId(parts: {
  * NOTE: digest / highlights / periods / letter fan-out branches were removed per design revision
  * (FanEar runs no LLM and sends raw transcripts only).
  */
+function isFanearTestEvent(parsed: unknown): boolean {
+  if (!isPlainObject(parsed)) {
+    return false;
+  }
+  return parsed.event === 'test' || parsed.trigger === 'test';
+}
+
+function unwrapFanearContainer(
+  container: Record<string, unknown>,
+  allowDataUnwrap: boolean,
+): CandidateEvent[] {
+  if (isPlainObject(container.day) && (Array.isArray(container.day.conversations) || Array.isArray(container.day.records))) {
+    const out: CandidateEvent[] = [];
+    if (Array.isArray(container.day.conversations)) {
+      for (const conv of container.day.conversations) {
+        out.push({ raw: conv, defaultEventType: 'conversation' });
+      }
+    }
+    if (Array.isArray(container.day.records)) {
+      for (const rec of container.day.records) {
+        out.push({ raw: rec, defaultEventType: 'record' });
+      }
+    }
+    return out;
+  }
+
+  const hasDirectChunkId = Boolean(pickNonEmptyString(container, ['chunkID', 'chunkId', 'chunk_id']));
+  if (!hasDirectChunkId && (Array.isArray(container.conversations) || Array.isArray(container.records))) {
+    const out: CandidateEvent[] = [];
+    if (Array.isArray(container.conversations)) {
+      for (const conv of container.conversations) {
+        out.push({ raw: conv, defaultEventType: 'conversation' });
+      }
+    }
+    if (Array.isArray(container.records)) {
+      for (const rec of container.records) {
+        out.push({ raw: rec, defaultEventType: 'record' });
+      }
+    }
+    return out;
+  }
+
+  if (Array.isArray(container.events)) {
+    return container.events.map((item) => ({
+      raw: item,
+      defaultEventType: 'unknown',
+    }));
+  }
+
+  if (isPlainObject(container.event)) {
+    return [{ raw: container.event, defaultEventType: 'unknown' }];
+  }
+
+  // FanEar's real envelope wraps the payload in `data` (its test ping says:
+  // "真的内容按 data 里这个样子发"). Unwrap one level only; data.example
+  // inside a test event never reaches here because test events return early.
+  if (allowDataUnwrap) {
+    if (Array.isArray(container.data)) {
+      return container.data.map((item) => ({
+        raw: item,
+        defaultEventType: 'unknown',
+      }));
+    }
+    if (isPlainObject(container.data)) {
+      // Defensive (Grok P2, 2026-12-01): if data is only a wrapper around an
+      // example conversation object, unwrap the example. A data object that
+      // is itself a conversation (chunkId / sentences) always wins.
+      const dataLooksLikeEvent =
+        Boolean(pickNonEmptyString(container.data, ['chunkID', 'chunkId', 'chunk_id'])) ||
+        Array.isArray(container.data.sentences) ||
+        Array.isArray(container.data.utterances) ||
+        Array.isArray(container.data.segments);
+      if (!dataLooksLikeEvent && isPlainObject(container.data.example)) {
+        return unwrapFanearContainer(container.data.example, false);
+      }
+      return unwrapFanearContainer(container.data, false);
+    }
+  }
+
+  const looksLikeConversation =
+    Array.isArray(container.sentences) || Array.isArray(container.utterances) || Array.isArray(container.segments);
+  return [{ raw: container, defaultEventType: looksLikeConversation ? 'conversation' : 'unknown' }];
+}
+
 export function extractRawEvents(parsed: unknown): CandidateEvent[] {
   if (Array.isArray(parsed)) {
     return parsed.map((item) => ({
@@ -632,53 +721,7 @@ export function extractRawEvents(parsed: unknown): CandidateEvent[] {
     return [];
   }
 
-  if (isPlainObject(parsed.day) && (Array.isArray(parsed.day.conversations) || Array.isArray(parsed.day.records))) {
-    const out: CandidateEvent[] = [];
-    if (Array.isArray(parsed.day.conversations)) {
-      for (const conv of parsed.day.conversations) {
-        out.push({ raw: conv, defaultEventType: 'conversation' });
-      }
-    }
-    if (Array.isArray(parsed.day.records)) {
-      for (const rec of parsed.day.records) {
-        out.push({ raw: rec, defaultEventType: 'record' });
-      }
-    }
-    return out;
-  }
-
-  const hasDirectChunkId = Boolean(pickNonEmptyString(parsed, ['chunkID', 'chunkId', 'chunk_id']));
-  if (!hasDirectChunkId && (Array.isArray(parsed.conversations) || Array.isArray(parsed.records))) {
-    const out: CandidateEvent[] = [];
-    if (Array.isArray(parsed.conversations)) {
-      for (const conv of parsed.conversations) {
-        out.push({ raw: conv, defaultEventType: 'conversation' });
-      }
-    }
-    if (Array.isArray(parsed.records)) {
-      for (const rec of parsed.records) {
-        out.push({ raw: rec, defaultEventType: 'record' });
-      }
-    }
-    return out;
-  }
-
-  // FanEar's webhook body may wrap items in an `events` array (or a single
-  // `event` object). Without this branch {"events":[...]} fell through to the
-  // single-event case below and every item failed MISSING_CHUNK_ID, because
-  // the whole envelope has no chunkId (found 2026-12-01 in e2e smoke test).
-  if (Array.isArray(parsed.events)) {
-    return parsed.events.map((item) => ({
-      raw: item,
-      defaultEventType: 'unknown',
-    }));
-  }
-
-  if (isPlainObject(parsed.event)) {
-    return [{ raw: parsed.event, defaultEventType: 'unknown' }];
-  }
-
-  return [{ raw: parsed, defaultEventType: 'unknown' }];
+  return unwrapFanearContainer(parsed, true);
 }
 
 export async function normalizeEvent(
@@ -974,6 +1017,18 @@ export async function handleFanearWebhook(
   if (parsed === null || typeof parsed !== 'object') {
     await recordDebug({ error: 'INVALID_JSON_ROOT', contentType: request.headers.get('Content-Type'), bodyPreview: rawText.slice(0, 6000) });
     return jsonResponse({ ok: false, error: 'INVALID_JSON_ROOT' }, 400);
+  }
+
+  // FanEar connectivity ping: event/trigger === 'test'. Acknowledge with 200
+  // and touch nothing else — no dedupe/version KV writes, no bridge call, no
+  // Sheets write, and data.example must never be ingested as a real event.
+  // (Rate-limit KV writes still happen: they run before the body is read, so
+  // a test ping still consumes its rate-limit budget. Grok P1, 2026-12-01.)
+  if (isFanearTestEvent(parsed)) {
+    return jsonResponse(
+      { ok: true, test: true, total: 0, created: 0, updated: 0, duplicates: 0, truncated: 0, failed: 0, results: [] },
+      200,
+    );
   }
 
   const candidates = extractRawEvents(parsed);
