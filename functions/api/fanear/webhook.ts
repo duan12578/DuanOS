@@ -848,11 +848,16 @@ export async function handleFanearWebhook(
     return jsonResponse({ ok: false, error: 'BRIDGE_CONFIG_ERROR' }, 503);
   }
 
+  // Env.DUANOS_KV stays KVNamespaceLike (main's narrow type); cast locally
+  // where the FanEar webhook needs the 'json' get overload. Existing tests
+  // that build Env from a KVNamespaceLike mock keep compiling.
+  const kv = env.DUANOS_KV as unknown as KVNamespace;
+
   const nowMs = (runtime.nowMs ?? Date.now)();
   const maxRequests = runtime.rateLimitMax ?? RATE_LIMIT_MAX_REQUESTS;
 
   try {
-    const rate = await enforceRateLimit(env.DUANOS_KV, request, nowMs, maxRequests);
+    const rate = await enforceRateLimit(kv, request, nowMs, maxRequests);
     if (!rate.allowed) {
       return jsonResponse(
         { ok: false, error: 'RATE_LIMITED' },
@@ -951,7 +956,7 @@ export async function handleFanearWebhook(
       const { bridgePayload } = normalized;
       const versionKey = `fanear:ver:${bridgePayload.dedupeId}`;
 
-      const stored = await env.DUANOS_KV.get<StoredVersionRecord>(versionKey, 'json');
+      const stored = await kv.get<StoredVersionRecord>(versionKey, 'json');
       if (stored) {
         const numRollback =
           stored.versionNum !== undefined &&
@@ -1021,7 +1026,7 @@ export async function handleFanearWebhook(
         updatedAt: receivedAt,
       };
 
-      await env.DUANOS_KV.put(versionKey, JSON.stringify(nextRecord), {
+      await kv.put(versionKey, JSON.stringify(nextRecord), {
         expirationTtl: VERSION_KV_TTL_SECONDS,
       });
 

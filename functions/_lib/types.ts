@@ -6,9 +6,10 @@
  * - Env.FANEAR_WEBHOOK_SECRET: required (webhook Bearer secret, >= 32 chars,
  *   separate from APPS_SCRIPT_SHARED_SECRET).
  * - KVNamespace extends KVNamespaceLike with the 'json'/'arrayBuffer'/'stream'
- *   get overloads the FanEar webhook actually uses. Main's KVNamespaceLike
- *   alone cannot express get(key, 'json'): it only has get(key) -> string.
- *   Nothing here redefines KVNamespaceLike from scratch.
+ *   get overloads the FanEar webhook actually uses. Env.DUANOS_KV itself stays
+ *   KVNamespaceLike (main's narrow type): the webhook casts locally where it
+ *   needs the 'json' overload, so existing tests that build Env from a
+ *   KVNamespaceLike mock (tests/backend.test.ts) keep compiling.
  * - PagesContext is an alias for the PagesHandler context (main has no
  *   PagesContext type of its own). Webhook code uses it without a type
  *   parameter: PagesContext, not PagesContext<Env>.
@@ -35,7 +36,7 @@ export interface KVNamespace extends KVNamespaceLike {
 }
 
 export interface Env {
-  DUANOS_KV: KVNamespace;
+  DUANOS_KV: KVNamespaceLike;
   APPS_SCRIPT_WEB_APP_URL: string;
   APPS_SCRIPT_SHARED_SECRET: string;
   DUANOS_OWNER_PASSWORD_HASH: string;
