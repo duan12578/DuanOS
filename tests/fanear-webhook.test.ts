@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import {
   handleFanearWebhook,
   normalizeEvent,
+  extractRawEvents,
   computeShanghaiBusinessDate,
   escapeFormulaCell,
   truncateByCodePoints,
@@ -174,5 +175,26 @@ describe('boundaries', () => {
     assert.equal(escapeFormulaCell('-x'), "'-x");
     assert.equal(escapeFormulaCell('@x'), "'@x");
     assert.equal(escapeFormulaCell('plain'), 'plain');
+  });
+});
+
+describe('envelope shapes (events array, found 2026-12-01 e2e smoke test)', () => {
+  it('{"events":[...]} unwraps each item as its own candidate', () => {
+    const out = extractRawEvents({ events: [{ chunkId: 'c1' }, { chunkId: 'c2' }] });
+    assert.equal(out.length, 2);
+    assert.equal((out[0].raw as any).chunkId, 'c1');
+    assert.equal((out[1].raw as any).chunkId, 'c2');
+  });
+
+  it('{"events":[...]} reaches the bridge (was MISSING_CHUNK_ID before the fix)', async () => {
+    const kv = makeKV(); const env = makeEnv(kv);
+    const fetchFn = bridgeFetch('created');
+    const body = { events: [{ eventType: 'conversation', chunkId: 'smoke-e2e-1', conversationId: 'conv1', title: 'smoke', start: '2026-12-01T09:55:00+08:00' }] };
+    const r = await handleFanearWebhook(ctx(req(body), env), { bridgeOptions: { fetchFn } });
+    const j = await r.json();
+    assert.equal(r.status, 200);
+    assert.equal(j.created, 1);
+    assert.equal(j.results[0].ok, true);
+    assert.equal(fetchFn.calls(), 1);
   });
 });

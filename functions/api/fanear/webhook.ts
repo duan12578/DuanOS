@@ -663,6 +663,21 @@ export function extractRawEvents(parsed: unknown): CandidateEvent[] {
     return out;
   }
 
+  // FanEar's webhook body may wrap items in an `events` array (or a single
+  // `event` object). Without this branch {"events":[...]} fell through to the
+  // single-event case below and every item failed MISSING_CHUNK_ID, because
+  // the whole envelope has no chunkId (found 2026-12-01 in e2e smoke test).
+  if (Array.isArray(parsed.events)) {
+    return parsed.events.map((item) => ({
+      raw: item,
+      defaultEventType: 'unknown',
+    }));
+  }
+
+  if (isPlainObject(parsed.event)) {
+    return [{ raw: parsed.event, defaultEventType: 'unknown' }];
+  }
+
   return [{ raw: parsed, defaultEventType: 'unknown' }];
 }
 
