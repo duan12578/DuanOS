@@ -826,6 +826,26 @@ export async function handleFanearWebhook(
 ): Promise<Response> {
   const { request, env } = context;
 
+  if (request.method === 'GET') {
+    // Debug read: with a valid Bearer, return the recent failed-request
+    // records (see recordDebug below). Anything else keeps the old 405 so
+    // unauthenticated callers learn nothing about the endpoint.
+    const getSecret = env?.FANEAR_WEBHOOK_SECRET;
+    if (typeof getSecret !== 'string' || getSecret.trim().length === 0 || getSecret.length < MIN_WEBHOOK_SECRET_LENGTH) {
+      return jsonResponse({ ok: false, error: 'WEBHOOK_NOT_CONFIGURED' }, 503);
+    }
+    if (!env?.DUANOS_KV) {
+      return jsonResponse({ ok: false, error: 'KV_NOT_CONFIGURED' }, 503);
+    }
+    const getToken = extractStrictBearerToken(request.headers);
+    if (!getToken || !(await verifyBearerSecret(getToken, getSecret))) {
+      return jsonResponse({ ok: false, error: 'UNAUTHORIZED' }, 401);
+    }
+    const getKv = env.DUANOS_KV as unknown as KVNamespace;
+    const recent = (await getKv.get<unknown[]>('fanear:debug:recent', 'json')) ?? [];
+    return jsonResponse({ ok: true, debug: Array.isArray(recent) ? recent : [] }, 200);
+  }
+
   if (request.method !== 'POST') {
     return jsonResponse(
       { ok: false, error: 'METHOD_NOT_ALLOWED' },
@@ -870,6 +890,23 @@ export async function handleFanearWebhook(
   const nowMs = (runtime.nowMs ?? Date.now)();
   const maxRequests = runtime.rateLimitMax ?? RATE_LIMIT_MAX_REQUESTS;
 
+  // Debug capture for real FanEar pushes: FanEar only shows the HTTP status,
+  // so a 400 from the phone cannot be diagnosed from its screen. Failed
+  // requests are stored (body preview only, no Authorization header) under
+  // 'fanear:debug:recent' (max 5, TTL 1 day) and read back with an
+  // authenticated GET on this same route. Debug recording must never break
+  // the webhook itself, so every failure inside it is swallowed.
+  const recordDebug = async (record: Record<string, unknown>): Promise<void> => {
+    try {
+      const existing = (await kv.get<unknown[]>('fanear:debug:recent', 'json')) ?? [];
+      const list = Array.isArray(existing) ? existing : [];
+      list.unshift({ receivedAt: new Date(nowMs).toISOString(), ...record });
+      await kv.put('fanear:debug:recent', JSON.stringify(list.slice(0, 5)), { expirationTtl: 86400 });
+    } catch {
+      // ignore: diagnostics only
+    }
+  };
+
   try {
     const rate = await enforceRateLimit(kv, request, nowMs, maxRequests);
     if (!rate.allowed) {
@@ -892,6 +929,7 @@ export async function handleFanearWebhook(
   }
 
   if (!isJsonContentType(request.headers.get('Content-Type'))) {
+    await recordDebug({ error: 'UNSUPPORTED_CONTENT_TYPE', contentType: request.headers.get('Content-Type'), contentLength: contentLengthHeader });
     return jsonResponse({ ok: false, error: 'UNSUPPORTED_CONTENT_TYPE' }, 400);
   }
 
@@ -900,12 +938,15 @@ export async function handleFanearWebhook(
     bodyBytes = await readBodyWithByteLimit(request, MAX_REQUEST_BYTES);
   } catch (err) {
     if (err instanceof PayloadTooLargeError) {
+      await recordDebug({ error: 'PAYLOAD_TOO_LARGE', contentType: request.headers.get('Content-Type'), contentLength: contentLengthHeader });
       return jsonResponse({ ok: false, error: 'PAYLOAD_TOO_LARGE' }, 413);
     }
+    await recordDebug({ error: 'BODY_READ_FAILED', contentType: request.headers.get('Content-Type') });
     return jsonResponse({ ok: false, error: 'BODY_READ_FAILED' }, 400);
   }
 
   if (bodyBytes.byteLength === 0) {
+    await recordDebug({ error: 'EMPTY_BODY', contentType: request.headers.get('Content-Type') });
     return jsonResponse({ ok: false, error: 'EMPTY_BODY' }, 400);
   }
 
@@ -913,10 +954,12 @@ export async function handleFanearWebhook(
   try {
     rawText = new TextDecoder('utf-8', { fatal: true }).decode(bodyBytes);
   } catch {
+    await recordDebug({ error: 'INVALID_UTF8', contentType: request.headers.get('Content-Type'), byteLength: bodyBytes.byteLength });
     return jsonResponse({ ok: false, error: 'INVALID_UTF8' }, 400);
   }
 
   if (rawText.trim().length === 0) {
+    await recordDebug({ error: 'EMPTY_BODY', contentType: request.headers.get('Content-Type') });
     return jsonResponse({ ok: false, error: 'EMPTY_BODY' }, 400);
   }
 
@@ -924,19 +967,23 @@ export async function handleFanearWebhook(
   try {
     parsed = JSON.parse(rawText);
   } catch {
+    await recordDebug({ error: 'INVALID_JSON', contentType: request.headers.get('Content-Type'), bodyPreview: rawText.slice(0, 6000) });
     return jsonResponse({ ok: false, error: 'INVALID_JSON' }, 400);
   }
 
   if (parsed === null || typeof parsed !== 'object') {
+    await recordDebug({ error: 'INVALID_JSON_ROOT', contentType: request.headers.get('Content-Type'), bodyPreview: rawText.slice(0, 6000) });
     return jsonResponse({ ok: false, error: 'INVALID_JSON_ROOT' }, 400);
   }
 
   const candidates = extractRawEvents(parsed);
   if (candidates.length === 0) {
+    await recordDebug({ error: 'EMPTY_EVENTS', contentType: request.headers.get('Content-Type'), bodyPreview: rawText.slice(0, 6000) });
     return jsonResponse({ ok: false, error: 'EMPTY_EVENTS' }, 400);
   }
 
   if (candidates.length > MAX_EVENTS_PER_REQUEST) {
+    await recordDebug({ error: 'TOO_MANY_EVENTS', contentType: request.headers.get('Content-Type'), receivedEvents: candidates.length });
     return jsonResponse(
       {
         ok: false,
@@ -1111,6 +1158,17 @@ export async function handleFanearWebhook(
     failed,
     results,
   };
+
+  if (failed > 0) {
+    await recordDebug({
+      error: 'EVENT_FAILURES',
+      contentType: request.headers.get('Content-Type'),
+      total: candidates.length,
+      failed,
+      results,
+      bodyPreview: rawText.slice(0, 6000),
+    });
+  }
 
   return jsonResponse(responseBody, outerStatus);
 }
