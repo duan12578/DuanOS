@@ -72,9 +72,9 @@ describe('fanear webhook auth and validation', () => {
     assert.equal(r2.status, 401);
   });
 
-  it('rejects non-POST with 405', async () => {
+  it('rejects non-POST with 405 (GET is now the authenticated debug read)', async () => {
     const kv = makeKV(); const env = makeEnv(kv);
-    const r = await handleFanearWebhook(ctx(new Request('https://duanos.pages.dev/api/fanear/webhook', { method: 'GET' }), env));
+    const r = await handleFanearWebhook(ctx(new Request('https://duanos.pages.dev/api/fanear/webhook', { method: 'DELETE' }), env));
     assert.equal(r.status, 405);
   });
 
