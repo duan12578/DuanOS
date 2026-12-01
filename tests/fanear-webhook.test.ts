@@ -72,9 +72,9 @@ describe('fanear webhook auth and validation', () => {
     assert.equal(r2.status, 401);
   });
 
-  it('rejects non-POST with 405', async () => {
+  it('rejects non-POST with 405 (GET is now the authenticated debug read)', async () => {
     const kv = makeKV(); const env = makeEnv(kv);
-    const r = await handleFanearWebhook(ctx(new Request('https://duanos.pages.dev/api/fanear/webhook', { method: 'GET' }), env));
+    const r = await handleFanearWebhook(ctx(new Request('https://duanos.pages.dev/api/fanear/webhook', { method: 'DELETE' }), env));
     assert.equal(r.status, 405);
   });
 
@@ -175,6 +175,45 @@ describe('boundaries', () => {
     assert.equal(escapeFormulaCell('-x'), "'-x");
     assert.equal(escapeFormulaCell('@x'), "'@x");
     assert.equal(escapeFormulaCell('plain'), 'plain');
+  });
+});
+
+describe('debug capture (real FanEar 400, 2026-12-01)', () => {
+  it('authenticated GET returns the debug list', async () => {
+    const kv = makeKV(); const env = makeEnv(kv);
+    const r = await handleFanearWebhook(ctx(new Request('https://duanos.pages.dev/api/fanear/webhook', {
+      method: 'GET', headers: { authorization: `Bearer ${SECRET}` },
+    }), env));
+    assert.equal(r.status, 200);
+    assert.deepEqual((await r.json()).debug, []);
+  });
+
+  it('unauthenticated GET returns 401 (debug read needs the Bearer)', async () => {
+    const kv = makeKV(); const env = makeEnv(kv);
+    const r = await handleFanearWebhook(ctx(new Request('https://duanos.pages.dev/api/fanear/webhook', { method: 'GET' }), env));
+    assert.equal(r.status, 401);
+  });
+
+  it('unsupported content-type is recorded in debug', async () => {
+    const kv = makeKV(); const env = makeEnv(kv);
+    const r = await handleFanearWebhook(ctx(new Request('https://duanos.pages.dev/api/fanear/webhook', {
+      method: 'POST', headers: { authorization: `Bearer ${SECRET}`, 'content-type': 'text/plain' }, body: 'hello',
+    }), env));
+    assert.equal(r.status, 400);
+    const debug = await kv.get('fanear:debug:recent', 'json');
+    assert.equal(debug[0].error, 'UNSUPPORTED_CONTENT_TYPE');
+    assert.equal(debug[0].contentType, 'text/plain');
+  });
+
+  it('per-event failures are recorded with body preview', async () => {
+    const kv = makeKV(); const env = makeEnv(kv);
+    const fetchFn = bridgeFetch();
+    const r = await handleFanearWebhook(ctx(req({ eventType: 'chunk', conversationId: 'conv1' }), env), { bridgeOptions: { fetchFn } });
+    assert.equal(r.status, 400);
+    const debug = await kv.get('fanear:debug:recent', 'json');
+    assert.equal(debug[0].error, 'EVENT_FAILURES');
+    assert.equal(debug[0].results[0].error, 'MISSING_CHUNK_ID');
+    assert.ok(debug[0].bodyPreview.includes('conv1'));
   });
 });
 
