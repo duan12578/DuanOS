@@ -423,24 +423,35 @@ function pickStringOrEmpty(obj: Record<string, unknown>, keys: string[]): string
 
 function extractChunkId(raw: Record<string, unknown>): string {
   const direct = pickNonEmptyString(raw, ['chunkID', 'chunkId', 'chunk_id']);
-  if (direct) {
-    return direct;
-  }
-
+  if (direct) { return direct; }
   for (const listKey of ['sentences', 'utterances', 'segments', 'items']) {
     const list = raw[listKey];
     if (Array.isArray(list)) {
       for (const item of list) {
         if (isPlainObject(item)) {
           const nested = pickNonEmptyString(item, ['chunkID', 'chunkId', 'chunk_id']);
-          if (nested) {
-            return nested;
-          }
+          if (nested) { return nested; }
         }
       }
     }
   }
-
+  for (const arrayKey of ['chunkIDs', 'chunkIds', 'chunk_ids']) {
+    const ids = raw[arrayKey];
+    if (Array.isArray(ids)) {
+      for (const entry of ids) {
+        if (typeof entry === 'string' && entry.trim()) {
+          return entry.trim();
+        }
+      }
+    }
+  }
+  const rawId = pickNonEmptyString(raw, ['id']);
+  if (rawId && rawId.startsWith('analysis-')) {
+    const stripped = rawId.slice('analysis-'.length).trim();
+    if (stripped) {
+      return stripped;
+    }
+  }
   return '';
 }
 
@@ -709,19 +720,23 @@ function unwrapFanearContainer(
   return [{ raw: container, defaultEventType: looksLikeConversation ? 'conversation' : 'unknown' }];
 }
 
-export function extractRawEvents(parsed: unknown): CandidateEvent[] {
+export function extractRawEvents(parsed: unknown): Array<{ raw: unknown; defaultEventType: string }> {
   if (Array.isArray(parsed)) {
-    return parsed.map((item) => ({
-      raw: item,
-      defaultEventType: 'unknown',
-    }));
+    return parsed.map((item) => ({ raw: item, defaultEventType: 'unknown' }));
   }
-
   if (!isPlainObject(parsed)) {
     return [];
   }
-
-  return unwrapFanearContainer(parsed, true);
+  const candidates = unwrapFanearContainer(parsed, true);
+  const envelopeEvent = pickNonEmptyString(parsed, ['event']).toLowerCase();
+  if (parsed.data !== undefined && KNOWN_FANEAR_EVENT_TYPES.has(envelopeEvent)) {
+    return candidates.map((candidate) =>
+      candidate.defaultEventType === 'unknown'
+        ? { ...candidate, defaultEventType: envelopeEvent }
+        : candidate
+    );
+  }
+  return candidates;
 }
 
 export async function normalizeEvent(
@@ -782,7 +797,7 @@ export async function normalizeEvent(
     truncationFlags.push('TITLE_TRUNCATED');
   }
 
-  const summaryRaw = escapeFormulaCell(pickStringOrEmpty(raw, ['summary']));
+  const summaryRaw = escapeFormulaCell(pickNonEmptyString(raw, ['summary', 'text']));
   const summaryTrunc = truncateByCodePoints(summaryRaw, MAX_SUMMARY_LENGTH);
   if (summaryTrunc.truncated) {
     truncationFlags.push('SUMMARY_TRUNCATED');

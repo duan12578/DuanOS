@@ -8,6 +8,7 @@ import {
   handleFanearWebhook,
   normalizeEvent,
   extractRawEvents,
+  computeDedupeId,
   computeShanghaiBusinessDate,
   escapeFormulaCell,
   truncateByCodePoints,
@@ -384,5 +385,119 @@ describe('envelope shapes (events array, found 2026-12-01 e2e smoke test)', () =
     assert.equal(j.created, 1);
     assert.equal(j.results[0].ok, true);
     assert.equal(fetchFn.calls(), 1);
+  });
+});
+
+describe('Grok record events (chunkIDs / analysis- id, found 2026-12-01 14:16)', () => {
+  const realRecordPayload = {
+    action: 'created',
+    data: {
+      analysis: {
+        addressings: [],
+        analyzedAt: '2026-12-01T13:42:58.303+08:00',
+        noCommitmentReason: '本块只有喃喃自语和严重转录错误，无任何明确承诺或待办事项',
+        remarks: [],
+        suspectedTerms: [],
+      },
+      at: '2026-12-01T09:52:59.623+08:00',
+      chunkIDs: ['D8D60182-923E-4039-B400-BFF8564EF203'],
+      conversationIDs: [],
+      id: 'analysis-D8D60182-923E-4039-B400-BFF8564EF203',
+      kind: 'chunkSummaries',
+      text: '我独自喃喃自语，录音转录质量极差',
+      title: '自言自语',
+    },
+    day: '2026-12-01',
+    event: 'record',
+    id: 'analysis-D8D60182-923E-4039-B400-BFF8564EF203',
+    revision: '8174c464f787c230',
+    schema_version: 1,
+    sent_at: '2026-12-01T14:16:29.695+08:00',
+    timeZone: 'Asia/Shanghai',
+    trigger: 'auto',
+  };
+
+  function capturingBridge() {
+    const bodies: string[] = [];
+    const fn = (async (_input: any, init?: any) => {
+      const rawBody = String(init?.body ?? '');
+      bodies.push(rawBody);
+      const parsed = JSON.parse(rawBody || '{}');
+      const payload = (parsed as any).payload ?? {};
+      return new Response(JSON.stringify({ ok: true, action: 'created', created: true, updated: false, duplicate: false, row: 2, dedupeId: payload.dedupeId, status: payload.status ?? 'pending' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as any;
+    fn.calls = () => bodies.length;
+    fn.bodies = () => bodies;
+    return fn;
+  }
+
+  it('ingests a real Grok chunkSummaries record: 200, eventType record, summary from text', async () => {
+    const kv = makeKV(); const env = makeEnv(kv);
+    const fetchFn = capturingBridge();
+    const r = await handleFanearWebhook(ctx(req(realRecordPayload), env), { bridgeOptions: { fetchFn } });
+    const j = await r.json();
+    assert.equal(r.status, 200);
+    assert.equal(j.ok, true);
+    assert.equal(j.total, 1);
+    assert.equal(j.created, 1);
+    assert.equal(j.failed, 0);
+    assert.equal(fetchFn.calls(), 1);
+    const forwarded = JSON.parse(fetchFn.bodies()[0] ?? '{}');
+    const p = forwarded.payload;
+    assert.equal(p.eventType, 'record');
+    assert.equal(p.chunkId, 'D8D60182-923E-4039-B400-BFF8564EF203');
+    assert.equal(p.title, '自言自语');
+    assert.equal(p.summary, '我独自喃喃自语，录音转录质量极差');
+    assert.equal(p.date, '2026-12-01');
+    assert.equal(p.status, 'pending');
+    // recordKind / itemId are folded into dedupeId only: assert the hash
+    // matches the tuple built from the record's own kind + analysis- id.
+    const expected = await computeDedupeId({ eventType: 'record', chunkId: 'D8D60182-923E-4039-B400-BFF8564EF203', conversationId: '', recordKind: 'chunkSummaries', itemId: 'analysis-D8D60182-923E-4039-B400-BFF8564EF203' });
+    assert.equal(p.dedupeId, expected);
+    assert.equal(j.results[0].dedupeId, expected);
+  });
+
+  it('re-sending the same record is a duplicate: same dedupeId, bridge not called again', async () => {
+    const kv = makeKV(); const env = makeEnv(kv);
+    const fetchFn = capturingBridge();
+    const r1 = await handleFanearWebhook(ctx(req(realRecordPayload), env), { bridgeOptions: { fetchFn } });
+    const j1 = await r1.json();
+    assert.equal(r1.status, 200);
+    assert.equal(j1.created, 1);
+    const r2 = await handleFanearWebhook(ctx(req(realRecordPayload), env), { bridgeOptions: { fetchFn } });
+    const j2 = await r2.json();
+    assert.equal(r2.status, 200);
+    assert.equal(j2.total, 1);
+    assert.equal(j2.created, 0);
+    assert.equal(j2.duplicates, 1);
+    assert.equal(fetchFn.calls(), 1);
+    assert.equal(j2.results[0].dedupeId, j1.results[0].dedupeId);
+  });
+
+  it('record with empty chunkIDs and non-analysis id still returns 400 MISSING_CHUNK_ID', async () => {
+    const kv = makeKV(); const env = makeEnv(kv);
+    const fetchFn = bridgeFetch();
+    const body = {
+      action: 'created',
+      data: {
+        at: '2026-12-01T09:52:59.623+08:00',
+        chunkIDs: [],
+        id: 'rec-without-chunk-id',
+        kind: 'chunkSummaries',
+        text: '缺失 chunkId 的异常记录',
+        title: '异常记录',
+      },
+      day: '2026-12-01',
+      event: 'record',
+      id: 'rec-without-chunk-id',
+      sent_at: '2026-12-01T14:16:29.695+08:00',
+      trigger: 'auto',
+    };
+    const r = await handleFanearWebhook(ctx(req(body), env), { bridgeOptions: { fetchFn } });
+    const j = await r.json();
+    assert.equal(r.status, 400);
+    assert.equal(j.ok, false);
+    assert.equal(j.results[0].error, 'MISSING_CHUNK_ID');
+    assert.equal(fetchFn.calls(), 0);
   });
 });
