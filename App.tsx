@@ -1,5 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, AppState, KeyboardAvoidingView, Linking, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { ActivityIndicator, Alert, AppState, KeyboardAvoidingView, Linking, Modal, Platform, Pressable, ScrollView, StatusBar, StyleSheet, Text, TextInput, useColorScheme, View } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -12,20 +12,29 @@ import { applyReviewStatuses, mergeLedgerRows, pendingSyncCount, recoverStuckSyn
 import { receiptPendingMessage, reviewErrorLabel, safeSyncErrorCode, syncErrorLabel } from './src/sync-errors';
 
 const KEY = 'duanos:entries:v1';
-const C = {
-  bg: '#F2F2F7',
-  card: '#FFFFFF',
-  ink: '#000000',
-  secondary: '#3C3C43',
-  muted: '#8E8E93',
-  accent: '#007AFF',
-  pale: '#EBF3FF',
-  gray: '#E5E5EA',
-  line: '#E5E5EA',
-  green: '#34C759',
-  red: '#FF3B30',
-  orange: '#FF9500',
+// Semantic palette following Apple HIG (dark-mode.md / color.md): colors are named by
+// role and adapt to the system appearance; no app-specific appearance switch.
+// Contrast: caption/link/button text meets 4.5:1 in both appearances
+// (accessibility.md; accent fill/text values per apple-design-skill tokens.md).
+type Palette = typeof lightPalette;
+const lightPalette = {
+  bg: '#F2F2F7', card: '#FFFFFF', ink: '#000000', onInk: '#FFFFFF',
+  secondary: '#48484A', muted: '#636366',
+  accent: '#007AFF', accentFill: '#0071EC', accentText: '#0062CE', pale: '#E8F1FE',
+  gray: '#E5E5EA', line: '#D1D1D6',
+  green: '#34C759', greenText: '#1F7A33', red: '#FF3B30', redText: '#D70015',
+  orange: '#FF9500', orangeText: '#B25000', orangePale: '#FFF4E5',
 };
+const darkPalette: Palette = {
+  bg: '#000000', card: '#1C1C1E', ink: '#FFFFFF', onInk: '#000000',
+  secondary: '#AEAEB2', muted: '#98989F',
+  accent: '#0A84FF', accentFill: '#0974DF', accentText: '#3F9EFF', pale: '#0A2A4A',
+  gray: '#2C2C2E', line: '#38383A',
+  green: '#30D158', greenText: '#30D158', red: '#FF453A', redText: '#FF6961',
+  orange: '#FF9F0A', orangeText: '#FF9F0A', orangePale: '#3A2A12',
+};
+const ThemeContext = createContext<{ C: Palette; s: ReturnType<typeof makeStyles> }>({ C: lightPalette, s: makeStyles(lightPalette) });
+const useTheme = () => useContext(ThemeContext);
 type Icon = React.ComponentProps<typeof Ionicons>['name'];
 const icons: Record<Kind, Icon> = { ledger: 'wallet-outline', todo: 'checkbox-outline', reminder: 'notifications-outline', review: 'book-outline' };
 const examples: Record<Kind, string> = { ledger: '微信支付午饭 25 元', todo: '待办：明天拿快递，不需要提醒', reminder: '明天晚上8点提醒我背英语单词', review: '每日复盘：今天完成了什么，有哪些收获？' };
@@ -44,13 +53,18 @@ const reviewStatusLabel = (entry: Entry) => {
   return '待同步到云端收件箱';
 };
 function Button({ title, onPress, secondary = false, disabled = false }: { title: string; onPress: () => void; secondary?: boolean; disabled?: boolean }) {
-  return <Pressable accessibilityRole="button" disabled={disabled} onPress={onPress} style={[s.button, secondary && s.secondary, disabled && { opacity: .45 }]}><Text style={[s.buttonText, secondary && { color: C.accent }]}>{title}</Text></Pressable>;
+  const { C, s } = useTheme();
+  return <Pressable accessibilityRole="button" accessibilityState={{ disabled }} disabled={disabled} onPress={onPress} style={({ pressed }) => [s.button, secondary && s.secondary, disabled && { opacity: .45 }, pressed && !disabled && { opacity: .7 }]}><Text style={[s.buttonText, secondary && { color: C.accentText }]}>{title}</Text></Pressable>;
 }
 function Field({ label, value, onChange, placeholder, numeric = false, multiline = false }: { label: string; value: string; onChange: (v: string) => void; placeholder?: string; numeric?: boolean; multiline?: boolean }) {
+  const { C, s } = useTheme();
   return <View style={{ gap: 8 }}><Text style={s.label}>{label}</Text><TextInput accessibilityLabel={label} value={value} onChangeText={onChange} placeholder={placeholder} placeholderTextColor={C.muted} keyboardType={numeric ? 'decimal-pad' : 'default'} multiline={multiline} style={[s.input, multiline && { minHeight: 112, textAlignVertical: 'top' }]} /></View>;
 }
 export default function App() { return <SafeAreaProvider><DuanOS /></SafeAreaProvider>; }
 function DuanOS() {
+  const scheme = useColorScheme();
+  const C = scheme === 'dark' ? darkPalette : lightPalette;
+  const s = useMemo(() => makeStyles(C), [C]);
   const [tab, setTab] = useState('首页');
   const [entries, setEntries] = useState<Entry[]>([]);
   const entriesRef = useRef<Entry[]>([]);
@@ -340,7 +354,7 @@ function DuanOS() {
     return { ...d, kind: k, date: nextDate };
   });
   const renderEntry = (e: Entry, isLast = false) => <View key={e.id} style={[s.entry, isLast && s.entryLast]}>
-    <View style={[s.iconBox, { backgroundColor: e.kind === 'review' ? '#FFF4E5' : C.pale }]}><Ionicons name={icons[e.kind]} size={20} color={e.kind === 'review' ? C.orange : C.accent} /></View>
+    <View style={[s.iconBox, { backgroundColor: e.kind === 'review' ? C.orangePale : C.pale }]}><Ionicons name={icons[e.kind]} size={20} color={e.kind === 'review' ? C.orange : C.accent} /></View>
     <View style={{ flex: 1, gap: 5 }}><Text style={[s.body, e.done && { textDecorationLine: 'line-through', color: C.muted }]}>{e.text}</Text><Text style={s.caption}>{labels[e.kind]} · {e.date}{e.account ? ` · ${e.account}${e.direction === 'transfer' && e.counterpartyAccount ? ` → ${e.counterpartyAccount}` : ''}` : ''}</Text>
       {e.kind === 'reminder' && <Text style={s.caption}>{timeLabel(e.dueAt!)} 北京时间 · {e.done ? '已完成' : e.notificationState === 'scheduled' ? '已安排通知' : '通知未安排'}</Text>}
       {e.kind === 'ledger' && <Text style={s.caption}>{e.syncState === 'synced' ? '已同步到 Google Sheets' : e.syncState === 'syncing' ? '正在同步' : e.syncState === 'error' ? syncErrorLabel(e.syncError) : '待同步'}</Text>}
@@ -351,12 +365,12 @@ function DuanOS() {
       {e.kind === 'review' && e.syncState === 'synced' && e.reviewState !== 'organized' && cloud.authenticated && <Pressable accessibilityRole="button" disabled={busy} onPress={() => void refreshReviewStatuses([e.id])} style={s.smallAction}><Text style={s.link}>{e.reviewState === 'ai_error' ? '重试' : '刷新状态'}</Text></Pressable>}
       {e.kind === 'review' && e.syncState === 'synced' && e.reviewState === 'organized' && isSafeHttpUrl(e.notionPageUrl) && <Pressable accessibilityRole="link" onPress={() => void openNotionPage(e.notionPageUrl!)} style={s.smallAction}><Text style={s.link}>在 Notion 查看</Text></Pressable>}
       <Pressable accessibilityRole="button" accessibilityLabel={`删除记录：${e.text}`} disabled={busy} onPress={() => remove(e)} style={s.smallAction}><Text style={s.caption}>删除</Text></Pressable></View>
-    </View>{e.kind === 'ledger' && <Text style={[s.money, e.direction === 'income' && { color: C.green }]}>{e.direction === 'transfer' ? '↔ ¥' : e.direction === 'income' ? '+' : '−'}{cash(e.amountCents!)}</Text>}
+    </View>{e.kind === 'ledger' && <Text style={[s.money, e.direction === 'income' && { color: C.greenText }]}>{e.direction === 'transfer' ? '↔ ¥' : e.direction === 'income' ? '+' : '−'}{cash(e.amountCents!)}</Text>}
   </View>;
-  return <SafeAreaView style={s.safe} edges={['top', 'bottom']}>
+  return <ThemeContext.Provider value={{ C, s }}><SafeAreaView style={s.safe} edges={['top', 'bottom']}><StatusBar barStyle={scheme === 'dark' ? 'light-content' : 'dark-content'} />
     <View style={s.top}><View style={s.row}><View style={s.logo}><Text style={s.logoText}>D</Text></View><Text style={s.brand}>DuanOS</Text></View><View style={s.badge}><View style={s.dot} /><Text style={s.caption}>{cloudLabel}</Text></View></View>
     <ScrollView contentContainerStyle={s.content} keyboardShouldPersistTaps="handled">
-      <Text style={s.eyebrow}>PERSONAL WORKSPACE / V0.2.0</Text>
+      <Text style={s.eyebrow}>PERSONAL WORKSPACE / V0.2.1</Text>
       <Text style={s.title}>{tab === '首页' ? '让生活，有条理。' : tab === '工作台' ? '把想法，变成行动。' : tab === 'AI' ? '一句话，开始整理。' : '每一步，都有记录。'}</Text>
       <Text style={s.subtitle}>{tab === '首页' ? `${today} · 只专注当下重要的事` : tab === '工作台' ? '记账、待办、提醒与复盘，集中管理' : tab === 'AI' ? '本地意图识别已就绪，无需 API Key' : '来自你的真实记录，不预填示例数据'}</Text>
       {(message || loadError) ? <View style={s.notice}><Pressable accessibilityRole="button" onPress={() => { setMessage(''); setPendingLocalDelete(null); }}><Text accessibilityLiveRegion="polite" style={s.body}>{loadError || message}</Text></Pressable>{pendingLocalDelete ? <View style={s.row}><Button title="仅删除本地记录" disabled={busy} onPress={() => void mutate(pendingLocalDelete, 'delete', true)} /><Pressable accessibilityRole="button" disabled={busy} onPress={() => { setPendingLocalDelete(null); setMessage(''); }} style={s.smallAction}><Text style={s.link}>取消</Text></Pressable></View> : null}</View> : null}
@@ -375,14 +389,14 @@ function DuanOS() {
       {tab === 'AI' && <>
         <View style={[s.card, s.aiCard]}><View style={[s.iconBox, { width: 56, height: 56, borderRadius: 16 }]}><Ionicons name="sparkles-outline" size={28} color={C.accent} /></View><Text style={s.sectionTitle}>你的统一输入助手</Text><Text style={[s.subtitle, { textAlign: 'center' }]}>输入一句话，识别后核对保存。{'\n'}可使用 iPhone 键盘自带的语音听写。</Text><Button title="输入一条记录" onPress={() => start()} disabled={!loaded} /></View>
         <Text style={s.sectionTitle}>试着这样说</Text>
-        <View style={s.list}>{kinds.map((k, i) => <Pressable accessibilityRole="button" disabled={!loaded} key={k} onPress={() => start(k)} style={[s.example, i === kinds.length - 1 && s.entryLast]}><View style={[s.iconBox, { backgroundColor: k === 'review' ? '#FFF4E5' : C.pale }]}><Ionicons name={icons[k]} size={20} color={k === 'review' ? C.orange : C.accent} /></View><View style={{ flex: 1, gap: 4 }}><Text style={s.label}>{labels[k]}</Text><Text style={s.body}>{examples[k]}</Text></View><Ionicons name="chevron-forward" size={16} color={C.muted} /></Pressable>)}</View>
+        <View style={s.list}>{kinds.map((k, i) => <Pressable accessibilityRole="button" disabled={!loaded} key={k} onPress={() => start(k)} style={[s.example, i === kinds.length - 1 && s.entryLast]}><View style={[s.iconBox, { backgroundColor: k === 'review' ? C.orangePale : C.pale }]}><Ionicons name={icons[k]} size={20} color={k === 'review' ? C.orange : C.accent} /></View><View style={{ flex: 1, gap: 4 }}><Text style={s.label}>{labels[k]}</Text><Text style={s.body}>{examples[k]}</Text></View><Ionicons name="chevron-forward" size={16} color={C.muted} /></Pressable>)}</View>
         <View style={s.notice}><Text style={s.sectionTitle}>DuanOS 云同步</Text><Text style={s.subtitle}>{cloud.authenticated ? 'Owner Session 已登录。记账可经私有桥接同步到 Google Sheets 并发送回执；每日复盘可发送到云端收件箱，由 AI 整理后写入 Notion。' : '当前使用本地模式。输入个人口令后可同步记账与每日复盘，待办和定时提醒仍保存在本机。'}</Text>{Platform.OS === 'web' && !cloud.authenticated && <><TextInput accessibilityLabel="Owner 登录口令" secureTextEntry value={ownerPassword} onChangeText={setOwnerPassword} placeholder="个人登录口令" placeholderTextColor={C.muted} style={s.input} /><Button title={authBusy ? '正在登录…' : '登录并启用云同步'} disabled={authBusy || !ownerPassword} onPress={() => void ownerLogin()} /></>}{Platform.OS === 'web' && cloud.authenticated && <Button title={authBusy ? '正在退出…' : '退出云端'} secondary disabled={authBusy} onPress={() => void ownerLogout()} />}</View>
       </>}
       {tab === '数据' && <>
-        <View style={s.stats}><View style={[s.card, s.stat]}><Text style={s.caption}>累计支出</Text><Text style={s.statNumber}>¥{cash(all.expense)}</Text></View><View style={[s.card, s.stat]}><Text style={s.caption}>累计收入</Text><Text style={[s.statNumber, { color: C.green }]}>¥{cash(all.income)}</Text></View></View>
+        <View style={s.stats}><View style={[s.card, s.stat]}><Text style={s.caption}>累计支出</Text><Text style={s.statNumber}>¥{cash(all.expense)}</Text></View><View style={[s.card, s.stat]}><Text style={s.caption}>累计收入</Text><Text style={[s.statNumber, { color: C.greenText }]}>¥{cash(all.income)}</Text></View></View>
         <View style={[s.card, { padding: 20, gap: 16 }]}><Text style={s.sectionTitle}>记录分布</Text>{kinds.map(k => { const count = entries.filter(e => e.kind === k).length; return <View key={k} style={{ gap: 8 }}><View style={s.rowBetween}><Text style={s.body}>{labels[k]}</Text><Text style={s.caption}>{count} 条</Text></View><View style={s.track}><View style={[s.fill, { width: `${entries.length ? count / entries.length * 100 : 0}%` }]} /></View></View>; })}</View>
         <View style={[s.card, { padding: 20, gap: 12 }]}><Text style={s.sectionTitle}>云端记账同步</Text><Text style={s.subtitle}>{cloud.authenticated ? '把 Google Sheets 里记的账拉回本机（比如在别处记的账），已有的不会重复。' : '登录云端后，可把 Google Sheets 里记的账拉回本机。'}</Text><Button title={pullBusy ? '正在同步…' : '同步云端记账'} disabled={!loaded || pullBusy || !cloud.authenticated} onPress={() => void pullLedger()} /></View>
-        <View style={[s.card, { padding: 20, gap: 12 }]}><Text style={s.sectionTitle}>数据与隐私</Text><Text style={s.subtitle}>所有记录先保存在当前设备。Owner 登录后，记账与每日复盘会经私有桥接同步；待办与提醒仅存本机；网络失败不会删除本地记录。</Text><Text style={s.caption}>金额汇总基于本地流水，不代表银行账户余额。</Text><Text style={s.caption}>DuanOS v0.2.0 · Asia/Shanghai</Text></View>
+        <View style={[s.card, { padding: 20, gap: 12 }]}><Text style={s.sectionTitle}>数据与隐私</Text><Text style={s.subtitle}>所有记录先保存在当前设备。Owner 登录后，记账与每日复盘会经私有桥接同步；待办与提醒仅存本机；网络失败不会删除本地记录。</Text><Text style={s.caption}>金额汇总基于本地流水，不代表银行账户余额。</Text><Text style={s.caption}>DuanOS v0.2.1 · Asia/Shanghai</Text></View>
       </>}
       <Text style={s.footer}>少一点切换，多一点专注。</Text>
     </ScrollView>
@@ -397,14 +411,14 @@ function DuanOS() {
           {draft.kind === 'reminder' && <><Field label="提醒时间（北京时间）" value={draft.time} onChange={time => patch({ time })} placeholder="YYYY-MM-DD HH:mm" /><Text style={s.caption}>单次本机通知，首次保存时申请系统通知权限。</Text></>}
           {draft.kind === 'todo' && <Text style={s.caption}>只保存待办，不申请通知权限。</Text>}
           {draft.kind === 'review' && <Text style={s.caption}>保存后将先存本机，连接云端后送至收件箱，由 AI 整理写入 Notion（04:00 前默认归属前一日）。</Text>}
-          {error ? <Text accessibilityLiveRegion="assertive" style={{ color: C.red, fontSize: 13, lineHeight: 19 }}>{error}</Text> : null}
+          {error ? <Text accessibilityLiveRegion="assertive" style={{ color: C.redText, fontSize: 13, lineHeight: 19 }}>{error}</Text> : null}
           <Button title={busy ? '正在保存…' : '确认保存'} onPress={() => void save()} disabled={busy || !draft.kind} /><Button title="返回修改输入" secondary disabled={busy} onPress={() => { setDraft(null); setError(''); }} />
         </>}
       </ScrollView></KeyboardAvoidingView></SafeAreaView>
     </Modal>
-  </SafeAreaView>;
+  </SafeAreaView></ThemeContext.Provider>;
 }
-const s = StyleSheet.create({
+function makeStyles(C: Palette) { return StyleSheet.create({
   safe: { flex: 1, backgroundColor: C.bg },
   modalSafe: { flex: 1, backgroundColor: C.card },
   top: { paddingHorizontal: 20, paddingVertical: 12, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
@@ -413,7 +427,7 @@ const s = StyleSheet.create({
   row: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   rowBetween: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 10 },
   logo: { backgroundColor: C.ink, width: 28, height: 28, borderRadius: 8, alignItems: 'center', justifyContent: 'center' },
-  logoText: { color: '#FFFFFF', fontSize: 16, fontWeight: '700' },
+  logoText: { color: C.onInk, fontSize: 16, fontWeight: '700' },
   brand: { fontSize: 17, fontWeight: '700', letterSpacing: -0.4, color: C.ink },
   badge: { flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: C.card, paddingHorizontal: 10, paddingVertical: 5, borderRadius: 999 },
   dot: { width: 6, height: 6, borderRadius: 3, backgroundColor: C.green },
@@ -431,7 +445,7 @@ const s = StyleSheet.create({
   caption: { fontSize: 13, lineHeight: 19, color: C.muted },
   label: { color: C.secondary, fontSize: 13, fontWeight: '600' },
   body: { color: C.ink, fontSize: 17, lineHeight: 24 },
-  link: { color: C.accent, fontSize: 13, fontWeight: '600' },
+  link: { color: C.accentText, fontSize: 13, fontWeight: '600' },
   grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 12 },
   quick: { width: '48%', flexGrow: 1, backgroundColor: C.card, paddingHorizontal: 14, paddingVertical: 16, borderRadius: 16, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
   card: { backgroundColor: C.card, borderRadius: 16, overflow: 'hidden' },
@@ -442,12 +456,12 @@ const s = StyleSheet.create({
   iconBox: { backgroundColor: C.pale, width: 38, height: 38, borderRadius: 10, justifyContent: 'center', alignItems: 'center' },
   money: { color: C.ink, fontSize: 17, fontWeight: '600', marginTop: 1 },
   smallAction: { minHeight: 44, justifyContent: 'center', paddingRight: 8 },
-  chip: { paddingHorizontal: 16, paddingVertical: 10, borderRadius: 12, backgroundColor: C.gray },
-  chipActive: { backgroundColor: C.accent },
-  button: { backgroundColor: C.accent, minHeight: 50, paddingHorizontal: 20, borderRadius: 12, justifyContent: 'center', alignItems: 'center' },
+  chip: { minHeight: 44, justifyContent: 'center', paddingHorizontal: 16, paddingVertical: 10, borderRadius: 12, backgroundColor: C.gray },
+  chipActive: { backgroundColor: C.accentFill },
+  button: { backgroundColor: C.accentFill, minHeight: 50, paddingHorizontal: 20, borderRadius: 12, justifyContent: 'center', alignItems: 'center' },
   secondary: { backgroundColor: C.gray },
   buttonText: { color: '#FFFFFF', fontSize: 17, fontWeight: '600' },
-  input: { backgroundColor: C.bg, borderWidth: 0, borderRadius: 10, padding: 14, fontSize: 17, color: C.ink },
+  input: { backgroundColor: C.bg, borderWidth: 0, borderRadius: 10, minHeight: 50, padding: 14, fontSize: 17, color: C.ink },
   notice: { backgroundColor: C.card, borderRadius: 16, padding: 18, gap: 12 },
   aiCard: { padding: 24, alignItems: 'center', gap: 14 },
   example: { paddingHorizontal: 16, paddingVertical: 14, borderBottomWidth: StyleSheet.hairlineWidth, borderColor: C.line, flexDirection: 'row', gap: 12, alignItems: 'center' },
@@ -458,7 +472,7 @@ const s = StyleSheet.create({
   fill: { height: 8, backgroundColor: C.accent, borderRadius: 4 },
   footer: { color: C.muted, textAlign: 'center', fontSize: 13, paddingVertical: 8 },
   nav: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-around', paddingTop: 8, paddingBottom: 6, paddingHorizontal: 8, backgroundColor: C.card, borderTopWidth: StyleSheet.hairlineWidth, borderColor: C.line },
-  navItem: { alignItems: 'center', justifyContent: 'center', gap: 3, flex: 1, paddingVertical: 4 },
-  navText: { color: C.muted, fontSize: 10, fontWeight: '500' },
-  plus: { backgroundColor: C.accent, width: 50, height: 50, borderRadius: 25, alignItems: 'center', justifyContent: 'center', marginHorizontal: 10, shadowColor: '#000000', shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.14, shadowRadius: 10, elevation: 4 },
-});
+  navItem: { alignItems: 'center', justifyContent: 'center', gap: 3, flex: 1, minHeight: 44, paddingVertical: 4 },
+  navText: { color: C.muted, fontSize: 11, fontWeight: '500' },
+  plus: { backgroundColor: C.accentFill, width: 50, height: 50, borderRadius: 25, alignItems: 'center', justifyContent: 'center', marginHorizontal: 10, shadowColor: '#000000', shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.14, shadowRadius: 10, elevation: 4 },
+}); }
