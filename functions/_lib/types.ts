@@ -44,6 +44,7 @@ export interface Env {
   APPS_SCRIPT_SHARED_SECRET: string;
   DUANOS_OWNER_PASSWORD_HASH: string;
   FANEAR_WEBHOOK_SECRET?: string;
+  GEMINI_API_KEY?: string;
 }
 
 export interface StoredSession { createdAt: number; expiresAt: number; }
