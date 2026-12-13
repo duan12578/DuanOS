@@ -57,6 +57,16 @@ describe('pure functions', () => {
     assert.equal(result.words.length, 2);
     assert.deepEqual(result.words[0], { text: '你好', start_offset: '0s', end_offset: '0.5s', speaker: 'A' });
   });
+  test('parseTranscribeResponse joins words when output_text empty', () => {
+    const result = parseTranscribeResponse({
+      output_text: '',
+      steps: [{ content: [{ annotations: [
+        { type: 'word_info', text: '你' },
+        { type: 'word_info', text: '好。' },
+      ] }] }],
+    });
+    assert.equal(result.transcript, '你好。');
+  });
   test('parseTranscribeResponse boundary', () => {
     assert.deepEqual(parseTranscribeResponse(null), { transcript: '', words: [] });
     assert.deepEqual(parseTranscribeResponse({}), { transcript: '', words: [] });
