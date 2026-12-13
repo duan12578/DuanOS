@@ -52,7 +52,7 @@ export function parseTranscribeResponse(json: unknown): ParsedTranscribe {
     return { transcript: '', words: [] };
   }
   const obj = json as Record<string, unknown>;
-  const transcript = typeof obj.output_text === 'string' ? obj.output_text : '';
+  const rawOutputText = typeof obj.output_text === 'string' ? obj.output_text : '';
   const words: WordItem[] = [];
   const steps = Array.isArray(obj.steps) ? obj.steps : [];
   for (const step of steps) {
@@ -79,6 +79,7 @@ export function parseTranscribeResponse(json: unknown): ParsedTranscribe {
       }
     }
   }
+  const transcript = rawOutputText || words.map((w) => w.text).join('');
   return { transcript, words };
 }
 
