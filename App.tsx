@@ -7,7 +7,7 @@ import * as Crypto from 'expo-crypto';
 import { beijingDate, decodeEntries, kinds, labels, makeEntry, recognize, reviewDate, totals, validate } from './src/domain';
 import type { Draft, Entry, Kind } from './src/domain';
 import { cancel, schedule } from './src/notifications';
-import { fetchCloudStatus, fetchLedgerRows, fetchReviewStatuses, loginOwner, logoutOwner, syncLedgerEntry, syncReviewEntry, voidLedgerEntry, type CloudStatus } from './src/cloud';
+import { fetchCloudStatus, fetchImportStatus, fetchLedgerRows, fetchReviewStatuses, importRecording, loginOwner, logoutOwner, submitImportFallback, syncLedgerEntry, syncReviewEntry, voidLedgerEntry, type CloudStatus } from './src/cloud';
 import { applyReviewStatuses, mergeLedgerRows, pendingSyncCount, recoverStuckSync, updateSync } from './src/sync';
 import { receiptPendingMessage, reviewErrorLabel, safeSyncErrorCode, syncErrorLabel } from './src/sync-errors';
 
@@ -60,6 +60,106 @@ function Field({ label, value, onChange, placeholder, numeric = false, multiline
   const { C, s } = useTheme();
   return <View style={{ gap: 8 }}><Text style={s.label}>{label}</Text><TextInput accessibilityLabel={label} value={value} onChangeText={onChange} placeholder={placeholder} placeholderTextColor={C.muted} keyboardType={numeric ? 'decimal-pad' : 'default'} multiline={multiline} style={[s.input, multiline && { minHeight: 112, textAlignVertical: 'top' }]} /></View>;
 }
+function FanearImportCard({ authenticated }: { authenticated: boolean }) {
+  const { C, s } = useTheme();
+  const fileRef = useRef<any>(null);
+  const pollTimerRef = useRef<any>(null);
+  const [fileName, setFileName] = useState('');
+  const [recordedAt, setRecordedAt] = useState('');
+  const [statusText, setStatusText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [importId, setImportId] = useState('');
+  const [failed, setFailed] = useState(false);
+  const [fallbackText, setFallbackText] = useState('');
+  const clearPollTimer = () => {
+    if (pollTimerRef.current != null) { clearInterval(pollTimerRef.current); pollTimerRef.current = null; }
+  };
+  useEffect(() => clearPollTimer, []);
+  if (Platform.OS !== 'web' || !authenticated) {
+    return <View style={[s.card, { padding: 20, gap: 12 }]}><Text style={s.sectionTitle}>饭耳录音导入</Text><Text style={s.subtitle}>登录云端后，在网页版选择饭耳导出的录音文件，Gemini 转写后自动进每日复盘整理。</Text></View>;
+  }
+  const handlePickFile = () => {
+    const doc = (globalThis as any).document;
+    if (!doc?.createElement) return;
+    const input: any = doc.createElement('input');
+    input.type = 'file'; input.accept = 'audio/*,.m4a';
+    input.onchange = () => {
+      const picked: any = input.files?.[0];
+      if (!picked) return;
+      fileRef.current = picked;
+      setFileName(typeof picked.name === 'string' ? picked.name : 'recording.m4a');
+      if (Number.isFinite(picked.lastModified)) setRecordedAt(new Date(picked.lastModified).toISOString());
+      setFailed(false); setStatusText('');
+    };
+    input.click();
+  };
+  const startPolling = (targetId: string) => {
+    clearPollTimer();
+    pollTimerRef.current = setInterval(async () => {
+      try {
+        const res = await fetchImportStatus(targetId);
+        if (res.status === 'done') {
+          clearPollTimer(); setBusy(false); setFailed(false);
+          setStatusText(`完成：${res.chars ?? 0} 字，已入库第 ${res.row ?? '?'} 行，等待整理进复盘`);
+        } else if (res.status === 'failed') {
+          clearPollTimer(); setBusy(false); setFailed(true);
+          setStatusText('Gemini 转写失败，可用饭耳苹果转写兜底');
+        }
+      } catch { /* transient, keep polling */ }
+    }, 5000);
+  };
+  const handleUpload = async () => {
+    const file: any = fileRef.current;
+    if (!file || busy) return;
+    clearPollTimer(); setBusy(true); setFailed(false); setStatusText('上传中…');
+    try {
+      const effectiveRecordedAt = recordedAt.trim() || (Number.isFinite(file.lastModified) ? new Date(file.lastModified).toISOString() : new Date().toISOString());
+      const created = await importRecording(file, effectiveRecordedAt, fileName || file.name || 'audio.m4a');
+      setImportId(created.import_id);
+      setStatusText('转写中…（长录音需要几分钟，可离开页面，回来在数据页看结果）');
+      startPolling(created.import_id);
+    } catch (err: any) {
+      setBusy(false);
+      setStatusText(`上传失败：${err?.message ?? String(err)}`);
+    }
+  };
+  const handleFallback = async () => {
+    if (!importId || busy) return;
+    setBusy(true);
+    try {
+      const res = await submitImportFallback(importId, fallbackText);
+      setFailed(false); setBusy(false);
+      setStatusText(`完成：${res.chars ?? fallbackText.length} 字，已入库第 ${res.row ?? '?'} 行，等待整理进复盘`);
+    } catch (err: any) {
+      setBusy(false);
+      setStatusText(`兜底入库失败：${err?.message ?? String(err)}`);
+    }
+  };
+  return (
+    <View style={[s.card, { padding: 20, gap: 12 }]}>
+      <Text style={s.sectionTitle}>饭耳录音导入</Text>
+      <Text style={s.subtitle}>选择饭耳导出的录音文件，Gemini 转写后自动进每日复盘整理。</Text>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+        <Button title="选择录音文件" onPress={handlePickFile} secondary disabled={busy} />
+        <Text style={s.body}>{fileName || '未选择文件'}</Text>
+      </View>
+      <View style={{ gap: 6 }}>
+        <Text style={s.body}>录音开始时间</Text>
+        <TextInput style={s.input} value={recordedAt} onChangeText={setRecordedAt} placeholder="2026-12-14T08:00:00+08:00" placeholderTextColor={C.muted} editable={!busy} />
+        <Text style={s.caption}>默认取文件修改时间，可改；格式 ISO，如 2026-12-14T08:00:00+08:00</Text>
+      </View>
+      <Button title="上传并转写" onPress={() => void handleUpload()} disabled={!fileName || busy} />
+      {statusText ? <Text style={s.body}>{statusText}</Text> : null}
+      {failed ? (
+        <View style={{ gap: 10 }}>
+          <TextInput style={[s.input, { minHeight: 120, textAlignVertical: 'top' }]} value={fallbackText} onChangeText={setFallbackText} placeholder="粘贴饭耳 App 里的苹果本地转写" placeholderTextColor={C.muted} multiline />
+          <Button title="用苹果转写兜底入库" onPress={() => void handleFallback()} secondary disabled={busy || !importId} />
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
 export default function App() { return <SafeAreaProvider><DuanOS /></SafeAreaProvider>; }
 function DuanOS() {
   const scheme = useColorScheme();
@@ -395,6 +495,7 @@ function DuanOS() {
       {tab === '数据' && <>
         <View style={s.stats}><View style={[s.card, s.stat]}><Text style={s.caption}>累计支出</Text><Text style={s.statNumber}>¥{cash(all.expense)}</Text></View><View style={[s.card, s.stat]}><Text style={s.caption}>累计收入</Text><Text style={[s.statNumber, { color: C.greenText }]}>¥{cash(all.income)}</Text></View></View>
         <View style={[s.card, { padding: 20, gap: 16 }]}><Text style={s.sectionTitle}>记录分布</Text>{kinds.map(k => { const count = entries.filter(e => e.kind === k).length; return <View key={k} style={{ gap: 8 }}><View style={s.rowBetween}><Text style={s.body}>{labels[k]}</Text><Text style={s.caption}>{count} 条</Text></View><View style={s.track}><View style={[s.fill, { width: `${entries.length ? count / entries.length * 100 : 0}%` }]} /></View></View>; })}</View>
+        <FanearImportCard authenticated={cloud.authenticated} />
         <View style={[s.card, { padding: 20, gap: 12 }]}><Text style={s.sectionTitle}>云端记账同步</Text><Text style={s.subtitle}>{cloud.authenticated ? '把 Google Sheets 里记的账拉回本机（比如在别处记的账），已有的不会重复。' : '登录云端后，可把 Google Sheets 里记的账拉回本机。'}</Text><Button title={pullBusy ? '正在同步…' : '同步云端记账'} disabled={!loaded || pullBusy || !cloud.authenticated} onPress={() => void pullLedger()} /></View>
         <View style={[s.card, { padding: 20, gap: 12 }]}><Text style={s.sectionTitle}>数据与隐私</Text><Text style={s.subtitle}>所有记录先保存在当前设备。Owner 登录后，记账与每日复盘会经私有桥接同步；待办与提醒仅存本机；网络失败不会删除本地记录。</Text><Text style={s.caption}>金额汇总基于本地流水，不代表银行账户余额。</Text><Text style={s.caption}>DuanOS v0.2.1 · Asia/Shanghai</Text></View>
       </>}
