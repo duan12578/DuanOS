@@ -159,3 +159,42 @@ export async function fetchReviewStatuses(ids: string[]): Promise<Record<string,
   }
   return merged;
 }
+
+export type ImportStatus = { ok: true; status: 'processing' | 'done' | 'failed'; chars?: number; row?: number; action?: string; fallback?: boolean; error?: string };
+
+async function importJson(res: Response): Promise<any> {
+  let data: any = null;
+  try { data = await res.json(); } catch { data = null; }
+  if (!res.ok) {
+    const code = data && typeof data.error === 'string' && data.error ? data.error : `HTTP_${res.status}`;
+    const err = new Error(code) as Error & { code?: string };
+    err.code = code;
+    throw err;
+  }
+  return data;
+}
+
+export async function importRecording(file: Blob, recordedAt: string, fileName: string): Promise<{ import_id: string }> {
+  const res = await fetch('/api/fanear/import', {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': file.type || 'audio/mp4', 'x-recorded-at': recordedAt, 'x-file-name': encodeURIComponent(fileName) },
+    body: file,
+  });
+  const data = await importJson(res);
+  return { import_id: String(data?.import_id ?? '') };
+}
+
+export async function fetchImportStatus(id: string): Promise<ImportStatus> {
+  const res = await fetch(`/api/fanear/import?id=${encodeURIComponent(id)}`, { method: 'GET', credentials: 'same-origin' });
+  return importJson(res) as Promise<ImportStatus>;
+}
+
+export async function submitImportFallback(id: string, transcript: string): Promise<{ row?: number; chars?: number; deduped?: boolean }> {
+  const res = await fetch('/api/fanear/import-fallback', {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ import_id: id, transcript }),
+  });
+  const data = await importJson(res);
+  return { row: data?.row, chars: data?.chars, deduped: data?.deduped };
+}
