@@ -33,6 +33,12 @@ const EXT_TO_MIME: Record<string, string> = {
 
 const encoder = new TextEncoder();
 
+export function transcriptionConfigForAttempt(attempt: number): Record<string, unknown> {
+  if (attempt <= 1) return { language_codes: ['zh-CN'], mode: { type: 'verbatim', timestamp_granularities: ['word'] } };
+  if (attempt === 2) return { language_codes: ['zh-CN'], mode: { type: 'verbatim' } };
+  return { language_codes: ['zh-CN'], mode: 'smart' };
+}
+
 export function asrKvKey(id: string): string {
   return `asr:${id}`;
 }
@@ -409,13 +415,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         },
       ],
       generation_config: {
-        transcription_config: {
-          language_codes: ['zh-CN'],
-          mode: {
-            type: 'verbatim',
-            timestamp_granularities: ['word'],
-          },
-        },
+        transcription_config: transcriptionConfigForAttempt(1),
       },
     };
 

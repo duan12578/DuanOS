@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { groupWordsToSegments, mimeFromFilename } from '../functions/api/fanear/asr/v1/audio/transcriptions.ts';
+import { groupWordsToSegments, mimeFromFilename, transcriptionConfigForAttempt } from '../functions/api/fanear/asr/v1/audio/transcriptions.ts';
 
 test('mimeFromFilename', () => {
   assert.equal(mimeFromFilename('a.m4a'), 'audio/mp4');
@@ -21,4 +21,11 @@ test('groupWordsToSegments gap and punctuation', () => {
   assert.equal(segs[1].start, 3);
   assert.equal(segs[1].end, 5);
   assert.equal(groupWordsToSegments([]).length, 0);
+});
+
+test('transcriptionConfigForAttempt downgrade tiers', () => {
+  assert.deepEqual((transcriptionConfigForAttempt(1) as any).mode, { type: 'verbatim', timestamp_granularities: ['word'] });
+  assert.deepEqual((transcriptionConfigForAttempt(2) as any).mode, { type: 'verbatim' });
+  assert.equal((transcriptionConfigForAttempt(3) as any).mode, 'smart');
+  assert.equal((transcriptionConfigForAttempt(4) as any).mode, 'smart');
 });

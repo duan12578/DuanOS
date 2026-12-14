@@ -8,6 +8,7 @@ import {
   openAiErrorResponse,
   parseInteractionId,
   parseOffsetSeconds,
+  transcriptionConfigForAttempt,
   truncateDetail,
 } from '../transcriptions.ts';
 
@@ -187,13 +188,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
                   },
                 ],
                 generation_config: {
-                  transcription_config: {
-                    language_codes: ['zh-CN'],
-                    mode: {
-                      type: 'verbatim',
-                      timestamp_granularities: ['word'],
-                    },
-                  },
+                  transcription_config: transcriptionConfigForAttempt(nextAttempts),
                 },
               }),
             },
