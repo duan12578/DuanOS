@@ -1,4 +1,3 @@
-// --- 1) functions/api/fanear/asr/v1/audio/transcriptions.ts ---
 import type { Env, PagesContext } from '../../../../../_lib/types.ts';
 import { isSupportedMime, parseTranscribeResponse, type WordItem } from '../../../transcribe.ts';
 
@@ -477,6 +476,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         asrKvKey(jobId),
         JSON.stringify({
           interaction_id: interactionId,
+          file_uri: fileInfo.uri,
+          mime_type: effectiveMime,
+          attempts: 1,
           created_at: new Date().toISOString(),
         }),
         { expirationTtl: ASR_KV_TTL_SECONDS },
