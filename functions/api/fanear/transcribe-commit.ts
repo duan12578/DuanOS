@@ -191,7 +191,20 @@ export async function onRequest(context: PagesContext): Promise<Response> {
   let rawJson = JSON.stringify({
     source: 'gemini-transcribe-1', recording_id: recordingId, recorded_at: recordedAt, segments, words: globalWords,
   });
-  if (rawJson.length > MAX_RAW_JSON_CHARS) rawJson = rawJson.slice(0, MAX_RAW_JSON_CHARS);
+  if (rawJson.length > MAX_RAW_JSON_CHARS) {
+    const compactSegments = segments.map((s) => ({ index: s.index, transcript: s.transcript, empty: s.empty }));
+    rawJson = JSON.stringify({
+      source: 'gemini-transcribe-1', recording_id: recordingId, recorded_at: recordedAt,
+      truncated: true, segments: compactSegments, words: [],
+    });
+    if (rawJson.length > MAX_RAW_JSON_CHARS) {
+      const trimmedSegments = compactSegments.map((s) => ({ ...s, transcript: s.transcript.slice(0, 2000) }));
+      rawJson = JSON.stringify({
+        source: 'gemini-transcribe-1', recording_id: recordingId, recorded_at: recordedAt,
+        truncated: true, segments: trimmedSegments, words: [],
+      });
+    }
+  }
 
   const [dedupeId, payloadHash] = await Promise.all([
     sha256Hex(`gemini-transcribe-v1|${recordingId}`),
