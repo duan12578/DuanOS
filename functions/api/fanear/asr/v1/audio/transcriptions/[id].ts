@@ -120,7 +120,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
       return new Response(
         JSON.stringify({
-          task: 'transcribe',
+          id,
+        status: 'completed',
+        task: 'transcribe',
           language: 'zh',
           duration,
           text: transcript,
