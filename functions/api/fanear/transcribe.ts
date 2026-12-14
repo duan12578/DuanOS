@@ -176,15 +176,30 @@ export async function onRequest(context: PagesContext): Promise<Response> {
   }
 
   const key = dedupKey(recordingId, segmentIndex);
+  let lockOwned = false;
+  const releaseLock = async (): Promise<void> => {
+    if (lockOwned) {
+      lockOwned = false;
+      try { await env.DUANOS_KV.delete(key); } catch { /* ignore */ }
+    }
+  };
   const cachedRaw = await env.DUANOS_KV.get(key);
   if (cachedRaw) {
     try {
       const parsed = JSON.parse(cachedRaw) as Record<string, unknown>;
-      return jsonResponse({ ...parsed, deduped: true }, 200);
+      if ('transcript' in parsed) {
+        return jsonResponse({ ...parsed, deduped: true }, 200);
+      }
+      if (parsed.processing === true && typeof parsed.started_at === 'number'
+          && Date.now() - parsed.started_at < 600_000) {
+        return jsonResponse({ ok: false, error: 'PROCESSING', retryable: true }, 409);
+      }
     } catch {
       // Fall through if cached value is malformed
     }
   }
+  await env.DUANOS_KV.put(key, JSON.stringify({ processing: true, started_at: Date.now() }), { expirationTtl: 600 });
+  lockOwned = true;
 
   const startedAt = Date.now();
   try {
@@ -202,11 +217,11 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     });
     if (!startRes.ok) {
       const errText = await startRes.text();
-      return jsonResponse({ ok: false, error: 'UPSTREAM', status: startRes.status, detail: truncateDetail(errText, apiKey) }, 502);
+      await releaseLock(); return jsonResponse({ ok: false, error: 'UPSTREAM', status: startRes.status, detail: truncateDetail(errText, apiKey) }, 502);
     }
     const uploadUrl = startRes.headers.get('x-goog-upload-url');
     if (!uploadUrl) {
-      return jsonResponse({ ok: false, error: 'UPSTREAM', detail: 'Missing x-goog-upload-url header in resumable upload start response' }, 502);
+      await releaseLock(); return jsonResponse({ ok: false, error: 'UPSTREAM', detail: 'Missing x-goog-upload-url header in resumable upload start response' }, 502);
     }
     const uploadRes = await fetch(uploadUrl, {
       method: 'POST',
@@ -219,25 +234,25 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     });
     if (!uploadRes.ok) {
       const errText = await uploadRes.text();
-      return jsonResponse({ ok: false, error: 'UPSTREAM', status: uploadRes.status, detail: truncateDetail(errText, apiKey) }, 502);
+      await releaseLock(); return jsonResponse({ ok: false, error: 'UPSTREAM', status: uploadRes.status, detail: truncateDetail(errText, apiKey) }, 502);
     }
     let uploadJson: unknown;
     try {
       uploadJson = await uploadRes.json();
     } catch {
-      return jsonResponse({ ok: false, error: 'UPSTREAM', detail: 'Invalid JSON in file upload response' }, 502);
+      await releaseLock(); return jsonResponse({ ok: false, error: 'UPSTREAM', detail: 'Invalid JSON in file upload response' }, 502);
     }
     let fileInfo = normalizeUploadedFile(uploadJson);
     if (!fileInfo) {
-      return jsonResponse({ ok: false, error: 'UPSTREAM', detail: 'Missing file metadata in upload response' }, 502);
+      await releaseLock(); return jsonResponse({ ok: false, error: 'UPSTREAM', detail: 'Missing file metadata in upload response' }, 502);
     }
     let pollCount = 0;
     while (fileInfo.state !== 'ACTIVE') {
       if (fileInfo.state === 'FAILED') {
-        return jsonResponse({ ok: false, error: 'UPSTREAM', detail: `Uploaded file entered FAILED state: ${fileInfo.name}` }, 502);
+        await releaseLock(); return jsonResponse({ ok: false, error: 'UPSTREAM', detail: `Uploaded file entered FAILED state: ${fileInfo.name}` }, 502);
       }
       if (pollCount >= MAX_POLL_ATTEMPTS) {
-        return jsonResponse({ ok: false, error: 'UPSTREAM', detail: `Timed out waiting for file ${fileInfo.name} to become ACTIVE (last state: ${fileInfo.state})` }, 502);
+        await releaseLock(); return jsonResponse({ ok: false, error: 'UPSTREAM', detail: `Timed out waiting for file ${fileInfo.name} to become ACTIVE (last state: ${fileInfo.state})` }, 502);
       }
       await sleep(POLL_INTERVAL_MS);
       pollCount++;
@@ -247,7 +262,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       });
       if (!pollRes.ok) {
         const errText = await pollRes.text();
-        return jsonResponse({ ok: false, error: 'UPSTREAM', status: pollRes.status, detail: truncateDetail(errText, apiKey) }, 502);
+        await releaseLock(); return jsonResponse({ ok: false, error: 'UPSTREAM', status: pollRes.status, detail: truncateDetail(errText, apiKey) }, 502);
       }
       const pollJson = await pollRes.json();
       const updated = normalizeUploadedFile(pollJson);
@@ -273,24 +288,24 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         headers: { 'x-goog-api-key': apiKey, 'Content-Type': 'application/json' },
         body: interactionBody,
       });
-      if (interactRes.status !== 429) break;
+      if (interactRes.status !== 429 && interactRes.status !== 503) break;
       if (attempt < RATE_LIMIT_BACKOFFS_MS.length) await sleep(RATE_LIMIT_BACKOFFS_MS[attempt]);
     }
     if (!interactRes) {
-      return jsonResponse({ ok: false, error: 'UPSTREAM', detail: 'No response received from interactions endpoint' }, 502);
+      await releaseLock(); return jsonResponse({ ok: false, error: 'UPSTREAM', detail: 'No response received from interactions endpoint' }, 502);
     }
     if (interactRes.status === 429) {
-      return jsonResponse({ ok: false, error: 'RATE_LIMITED', retryable: true }, 429);
+      await releaseLock(); return jsonResponse({ ok: false, error: 'RATE_LIMITED', retryable: true }, 429);
     }
     if (!interactRes.ok) {
       const errText = await interactRes.text();
-      return jsonResponse({ ok: false, error: 'UPSTREAM', status: interactRes.status, detail: truncateDetail(errText, apiKey) }, 502);
+      await releaseLock(); return jsonResponse({ ok: false, error: 'UPSTREAM', status: interactRes.status, detail: truncateDetail(errText, apiKey) }, 502);
     }
     let interactJson: unknown;
     try {
       interactJson = await interactRes.json();
     } catch {
-      return jsonResponse({ ok: false, error: 'UPSTREAM', detail: 'Invalid JSON in interactions response' }, 502);
+      await releaseLock(); return jsonResponse({ ok: false, error: 'UPSTREAM', detail: 'Invalid JSON in interactions response' }, 502);
     }
     const { transcript, words } = parseTranscribeResponse(interactJson);
     const payload = {
@@ -299,14 +314,16 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       recording_id: recordingId,
       segment_index: segmentIndex,
       transcript,
+      empty: transcript === '' && words.length === 0,
       words,
       deduped: false,
       elapsed_ms: Date.now() - startedAt,
     };
     await env.DUANOS_KV.put(key, JSON.stringify(payload), { expirationTtl: KV_TTL_SECONDS });
+    lockOwned = false;
     return jsonResponse(payload, 200);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    return jsonResponse({ ok: false, error: 'UPSTREAM', detail: truncateDetail(message, apiKey) }, 502);
+    await releaseLock(); return jsonResponse({ ok: false, error: 'UPSTREAM', detail: truncateDetail(message, apiKey) }, 502);
   }
 }
