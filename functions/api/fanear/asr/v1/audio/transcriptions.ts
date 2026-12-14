@@ -1,195 +1,566 @@
-import type { PagesContext } from '../../../../../_lib/types.ts';
+// --- 1) functions/api/fanear/asr/v1/audio/transcriptions.ts ---
+import type { Env, PagesContext } from '../../../../../_lib/types.ts';
 import { isSupportedMime, parseTranscribeResponse, type WordItem } from '../../../transcribe.ts';
 
-export interface AsrSegment { id: number; start: number; end: number; text: string; }
+export interface AsrSegment {
+  id: number;
+  start: number;
+  end: number;
+  text: string;
+}
+
+interface UploadedFileInfo {
+  uri: string;
+  mimeType: string;
+  name: string;
+  state: string;
+}
 
 const MAX_ASR_BYTES = 25 * 1024 * 1024;
+const POLL_INTERVAL_MS = 2000;
+const MAX_POLL_ATTEMPTS = 15;
+const BACKOFFS_MS = [1000, 2000, 4000];
+const GAP_THRESHOLD_SECONDS = 1.0;
+const ASR_KV_TTL_SECONDS = 86400;
+
 const EXT_TO_MIME: Record<string, string> = {
-  m4a: 'audio/mp4', mp3: 'audio/mpeg', wav: 'audio/wav',
-  ogg: 'audio/ogg', flac: 'audio/flac', webm: 'audio/webm',
+  m4a: 'audio/mp4',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  ogg: 'audio/ogg',
+  flac: 'audio/flac',
+  webm: 'audio/webm',
 };
+
 const encoder = new TextEncoder();
+
+export function asrKvKey(id: string): string {
+  return `asr:${id}`;
+}
+
+export function parseInteractionId(json: unknown): string | null {
+  if (!json || typeof json !== 'object') return null;
+  const obj = json as Record<string, unknown>;
+  if (typeof obj.id === 'string' && obj.id.trim()) {
+    return obj.id.trim();
+  }
+  if (typeof obj.name === 'string' && obj.name.trim()) {
+    return obj.name.trim();
+  }
+  return null;
+}
+
+export function interactionStatus(json: unknown): string {
+  if (!json || typeof json !== 'object') return '';
+  const obj = json as Record<string, unknown>;
+  return typeof obj.status === 'string' ? obj.status.trim().toLowerCase() : '';
+}
 
 export function mimeFromFilename(name: string): string | null {
   if (!name || typeof name !== 'string') return null;
-  const clean = name.split('?')[0].split('#')[0].trim().toLowerCase();
-  const dot = clean.lastIndexOf('.');
-  if (dot < 0 || dot === clean.length - 1) return null;
-  return EXT_TO_MIME[clean.slice(dot + 1)] ?? null;
+  const clean = name.split('?')[0]?.split('#')[0]?.trim().toLowerCase() ?? '';
+  const dotIdx = clean.lastIndexOf('.');
+  if (dotIdx < 0 || dotIdx === clean.length - 1) return null;
+  const ext = clean.slice(dotIdx + 1);
+  return EXT_TO_MIME[ext] ?? null;
 }
 
-function parseOffsetSeconds(s?: string): number {
+export function parseOffsetSeconds(s?: string): number {
   if (typeof s !== 'string') return 0;
-  const m = /^([+-]?\d+(?:\.\d+)?)s?$/i.exec(s.trim());
-  if (!m) return 0;
-  const n = Number.parseFloat(m[1]);
-  return Number.isFinite(n) ? n : 0;
+  const trimmed = s.trim();
+  if (!trimmed) return 0;
+  const match = /^([+-]?\d+(?:\.\d+)?)s?$/i.exec(trimmed);
+  if (!match) return 0;
+  const num = Number.parseFloat(match[1]);
+  return Number.isFinite(num) ? num : 0;
 }
 
 export function groupWordsToSegments(words: WordItem[]): AsrSegment[] {
   if (!Array.isArray(words) || words.length === 0) return [];
+
   const segments: AsrSegment[] = [];
-  let cur: WordItem[] = [];
-  let start = 0;
-  let end = 0;
+  let currentWords: WordItem[] = [];
+  let currentStart = 0;
+  let currentEnd = 0;
+
   const flush = () => {
-    if (!cur.length) return;
-    segments.push({ id: segments.length, start, end: Math.max(start, end), text: cur.map((w) => w.text ?? '').join('') });
-    cur = [];
+    if (currentWords.length === 0) return;
+    const text = currentWords.map((w) => w.text ?? '').join('');
+    segments.push({
+      id: segments.length,
+      start: currentStart,
+      end: Math.max(currentStart, currentEnd),
+      text,
+    });
+    currentWords = [];
   };
+
   for (const w of words) {
     if (!w || typeof w !== 'object') continue;
-    const ws = parseOffsetSeconds(w.start_offset);
-    const we = w.end_offset !== undefined ? parseOffsetSeconds(w.end_offset) : ws;
-    if (!cur.length) { cur.push(w); start = ws; end = Math.max(ws, we); }
-    else if (ws - end > 1.0) { flush(); cur.push(w); start = ws; end = Math.max(ws, we); }
-    else { cur.push(w); if (we > end) end = we; }
-    if (/[。！？!?]\s*$/.test(w.text ?? '')) flush();
+    const wStart = parseOffsetSeconds(w.start_offset);
+    const wEnd = w.end_offset !== undefined ? parseOffsetSeconds(w.end_offset) : wStart;
+    const wText = typeof w.text === 'string' ? w.text : '';
+
+    if (currentWords.length === 0) {
+      currentWords.push(w);
+      currentStart = wStart;
+      currentEnd = Math.max(wStart, wEnd);
+    } else {
+      const gap = wStart - currentEnd;
+      if (gap > GAP_THRESHOLD_SECONDS) {
+        flush();
+        currentWords.push(w);
+        currentStart = wStart;
+        currentEnd = Math.max(wStart, wEnd);
+      } else {
+        currentWords.push(w);
+        if (wEnd > currentEnd) {
+          currentEnd = wEnd;
+        }
+      }
+    }
+
+    if (/[。！？!?]\s*$/.test(wText)) {
+      flush();
+    }
   }
+
   flush();
   return segments;
 }
 
-function errRes(message: string, status: number, type = 'invalid_request_error'): Response {
-  return new Response(JSON.stringify({ error: { message, type } }), {
-    status, headers: { 'Content-Type': 'application/json' },
-  });
+export function openAiErrorResponse(
+  message: string,
+  status: number,
+  type = 'invalid_request_error',
+): Response {
+  return new Response(
+    JSON.stringify({
+      error: {
+        message,
+        type,
+      },
+    }),
+    {
+      status,
+      headers: {
+        'Content-Type': 'application/json',
+      },
+    },
+  );
 }
-const redact = (t: string, k?: string) => (k ? t.split(k).join('***') : t).slice(0, 500);
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-async function sha256Bytes(v: string): Promise<Uint8Array> {
-  return new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(v)));
+export function redactKey(text: string, apiKey?: string): string {
+  if (!apiKey) return text;
+  return text.split(apiKey).join('***');
 }
-function ctEqual(a: Uint8Array, b: Uint8Array): boolean {
+
+export function truncateDetail(raw: string, apiKey?: string): string {
+  return redactKey(raw, apiKey).slice(0, 500);
+}
+
+async function sha256Bytes(value: string): Promise<Uint8Array> {
+  const digest = await crypto.subtle.digest('SHA-256', encoder.encode(value));
+  return new Uint8Array(digest);
+}
+
+function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
   if (a.length !== b.length) return false;
-  let d = 0;
-  for (let i = 0; i < a.length; i++) d |= a[i] ^ b[i];
-  return d === 0;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
 }
 
-interface FileInfo { uri: string; mimeType: string; name: string; state: string; }
-function normalizeFile(raw: unknown): FileInfo | null {
+export async function authenticate(request: Request, env: Env): Promise<Response | null> {
+  const secret = env.FANEAR_WEBHOOK_SECRET;
+  if (!secret || secret.length < 32) {
+    return openAiErrorResponse('Service not configured', 503, 'server_error');
+  }
+
+  const authHeader = request.headers.get('Authorization') ?? '';
+  const match = /^Bearer\s+(\S+)$/.exec(authHeader.trim());
+  if (!match) {
+    return openAiErrorResponse('Unauthorized', 401, 'authentication_error');
+  }
+
+  const [providedHash, expectedHash] = await Promise.all([
+    sha256Bytes(match[1]),
+    sha256Bytes(secret),
+  ]);
+  if (!constantTimeEqual(providedHash, expectedHash)) {
+    return openAiErrorResponse('Unauthorized', 401, 'authentication_error');
+  }
+
+  return null;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function normalizeUploadedFile(raw: unknown): UploadedFileInfo | null {
   if (!raw || typeof raw !== 'object') return null;
   const r = raw as Record<string, unknown>;
-  const t = r.file && typeof r.file === 'object' ? (r.file as Record<string, unknown>) : r;
-  const uri = typeof t.uri === 'string' ? t.uri : '';
-  const name = typeof t.name === 'string' ? t.name : '';
+  const target =
+    r.file && typeof r.file === 'object' ? (r.file as Record<string, unknown>) : r;
+  const uri = typeof target.uri === 'string' ? target.uri : '';
+  const mimeType = typeof target.mimeType === 'string' ? target.mimeType : '';
+  const name = typeof target.name === 'string' ? target.name : '';
+  const state = typeof target.state === 'string' ? target.state : '';
   if (!uri || !name) return null;
-  return {
-    uri, name,
-    mimeType: typeof t.mimeType === 'string' ? t.mimeType : '',
-    state: typeof t.state === 'string' ? t.state : '',
-  };
+  return { uri, mimeType, name, state };
 }
 
 export async function onRequest(context: PagesContext): Promise<Response> {
   const { request, env } = context;
-  if (request.method !== 'POST') return errRes('Method not allowed', 405);
-  const secret = env.FANEAR_WEBHOOK_SECRET;
-  if (!secret || secret.length < 32) return errRes('Service not configured', 503, 'server_error');
-  const match = /^Bearer\s+(\S+)$/.exec((request.headers.get('Authorization') ?? '').trim());
-  if (!match) return errRes('Unauthorized', 401, 'authentication_error');
-  const [ph, eh] = await Promise.all([sha256Bytes(match[1]), sha256Bytes(secret)]);
-  if (!ctEqual(ph, eh)) return errRes('Unauthorized', 401, 'authentication_error');
 
-  let form: any;
-  try { form = await request.formData(); } catch { return errRes('Invalid multipart form data', 400); }
-  const fileField = form.get('file');
-  if (!fileField || typeof fileField !== 'object' || typeof (fileField as Blob).arrayBuffer !== 'function') {
-    return errRes('Missing file field', 400);
+  if (request.method !== 'POST') {
+    return openAiErrorResponse('Method not allowed', 405, 'invalid_request_error');
   }
-  const fileObj = fileField as Blob & { name?: string; type?: string };
+
+  const authErr = await authenticate(request, env);
+  if (authErr) {
+    return authErr;
+  }
+
+  let formData: any;
+  try {
+    formData = await request.formData();
+  } catch {
+    return openAiErrorResponse('Invalid multipart form data', 400, 'invalid_request_error');
+  }
+
+  const fileField = formData.get('file');
+  if (
+    !fileField ||
+    typeof fileField !== 'object' ||
+    typeof (fileField as Blob).arrayBuffer !== 'function'
+  ) {
+    return openAiErrorResponse('Missing file field', 400, 'invalid_request_error');
+  }
+
+  const fileObj = fileField as Blob & { name?: string; type?: string; size?: number };
   const fileName = typeof fileObj.name === 'string' ? fileObj.name : '';
   const rawType = typeof fileObj.type === 'string' ? fileObj.type.trim() : '';
+
   let mime: string | null = null;
   if (rawType && isSupportedMime(rawType)) {
     mime = rawType.split(';')[0].trim().toLowerCase();
   } else {
     const inferred = mimeFromFilename(fileName);
-    if (inferred && isSupportedMime(inferred)) mime = inferred;
-    else return errRes('Unsupported audio format', 400);
+    if (inferred && isSupportedMime(inferred)) {
+      mime = inferred;
+    } else {
+      return openAiErrorResponse('Unsupported audio format', 400, 'invalid_request_error');
+    }
   }
-  const rfRaw = form.get('response_format');
-  const responseFormat = typeof rfRaw === 'string' && rfRaw.trim() ? rfRaw.trim().toLowerCase() : 'json';
+
+  const responseFormatRaw = formData.get('response_format');
+  const responseFormat =
+    typeof responseFormatRaw === 'string' && responseFormatRaw.trim()
+      ? responseFormatRaw.trim().toLowerCase()
+      : 'json';
+
+  const preferHeader = request.headers.get('Prefer') ?? '';
+  const wantsAsync =
+    preferHeader.toLowerCase().includes('respond-async') && Boolean(env.DUANOS_KV);
+
   const audioBuffer = await fileObj.arrayBuffer();
-  if (audioBuffer.byteLength === 0) return errRes('Audio file is empty', 400);
-  if (audioBuffer.byteLength > MAX_ASR_BYTES) return errRes('Audio file exceeds 25MB limit', 413);
+  const byteLength = audioBuffer.byteLength;
+  if (byteLength === 0) {
+    return openAiErrorResponse('Audio file is empty', 400, 'invalid_request_error');
+  }
+  if (byteLength > MAX_ASR_BYTES) {
+    return openAiErrorResponse('Audio file exceeds 25MB limit', 413, 'invalid_request_error');
+  }
+
   const apiKey = env.GEMINI_API_KEY;
-  if (!apiKey) return errRes('Service not configured', 503, 'server_error');
+  if (!apiKey) {
+    return openAiErrorResponse('Service not configured', 503, 'server_error');
+  }
 
   try {
-    const startRes = await fetch('https://generativelanguage.googleapis.com/upload/v1beta/files', {
-      method: 'POST',
-      headers: {
-        'x-goog-api-key': apiKey,
-        'X-Goog-Upload-Protocol': 'resumable',
-        'X-Goog-Upload-Command': 'start',
-        'X-Goog-Upload-Header-Content-Length': String(audioBuffer.byteLength),
-        'X-Goog-Upload-Header-Content-Type': mime,
-        'Content-Type': 'application/json',
+    const startRes = await fetch(
+      'https://generativelanguage.googleapis.com/upload/v1beta/files',
+      {
+        method: 'POST',
+        headers: {
+          'x-goog-api-key': apiKey,
+          'X-Goog-Upload-Protocol': 'resumable',
+          'X-Goog-Upload-Command': 'start',
+          'X-Goog-Upload-Header-Content-Length': String(byteLength),
+          'X-Goog-Upload-Header-Content-Type': mime,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          file: {
+            display_name: fileName || 'fanear-asr',
+          },
+        }),
       },
-      body: JSON.stringify({ file: { display_name: fileName || 'fanear-asr' } }),
-    });
-    if (!startRes.ok) return errRes(`Upstream upload start failed (${startRes.status}): ${redact(await startRes.text(), apiKey)}`, 502, 'server_error');
+    );
+
+    if (!startRes.ok) {
+      const errText = await startRes.text();
+      return openAiErrorResponse(
+        `Upstream upload start failed (${startRes.status}): ${truncateDetail(errText, apiKey)}`,
+        502,
+        'server_error',
+      );
+    }
+
     const uploadUrl = startRes.headers.get('x-goog-upload-url');
-    if (!uploadUrl) return errRes('Upstream upload start missing x-goog-upload-url', 502, 'server_error');
+    if (!uploadUrl) {
+      return openAiErrorResponse(
+        'Upstream upload start missing x-goog-upload-url',
+        502,
+        'server_error',
+      );
+    }
+
     const uploadRes = await fetch(uploadUrl, {
       method: 'POST',
-      headers: { 'X-Goog-Upload-Command': 'upload, finalize', 'X-Goog-Upload-Offset': '0', 'Content-Length': String(audioBuffer.byteLength) },
+      headers: {
+        'X-Goog-Upload-Command': 'upload, finalize',
+        'X-Goog-Upload-Offset': '0',
+        'Content-Length': String(byteLength),
+      },
       body: audioBuffer,
     });
-    if (!uploadRes.ok) return errRes(`Upstream file upload failed (${uploadRes.status}): ${redact(await uploadRes.text(), apiKey)}`, 502, 'server_error');
-    let fileInfo = normalizeFile(await uploadRes.json());
-    if (!fileInfo) return errRes('Upstream upload response missing file metadata', 502, 'server_error');
-    for (let poll = 0; fileInfo.state !== 'ACTIVE'; poll++) {
-      if (fileInfo.state === 'FAILED') return errRes(`Upstream file entered FAILED state: ${fileInfo.name}`, 502, 'server_error');
-      if (poll >= 15) return errRes(`Timed out waiting for file ${fileInfo.name} to become ACTIVE`, 502, 'server_error');
-      await sleep(2000);
-      const pollRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/${fileInfo.name}`, {
-        headers: { 'x-goog-api-key': apiKey },
-      });
-      if (!pollRes.ok) return errRes(`Upstream file poll failed (${pollRes.status}): ${redact(await pollRes.text(), apiKey)}`, 502, 'server_error');
-      const updated = normalizeFile(await pollRes.json());
-      if (updated) fileInfo = { ...fileInfo, ...updated, mimeType: updated.mimeType || fileInfo.mimeType || mime };
+
+    if (!uploadRes.ok) {
+      const errText = await uploadRes.text();
+      return openAiErrorResponse(
+        `Upstream file upload failed (${uploadRes.status}): ${truncateDetail(errText, apiKey)}`,
+        502,
+        'server_error',
+      );
     }
-    const body = JSON.stringify({
+
+    const uploadJson = await uploadRes.json();
+    let fileInfo = normalizeUploadedFile(uploadJson);
+    if (!fileInfo) {
+      return openAiErrorResponse(
+        'Upstream upload response missing file metadata',
+        502,
+        'server_error',
+      );
+    }
+
+    let pollCount = 0;
+    while (fileInfo.state !== 'ACTIVE') {
+      if (fileInfo.state === 'FAILED') {
+        return openAiErrorResponse(
+          `Upstream file entered FAILED state: ${fileInfo.name}`,
+          502,
+          'server_error',
+        );
+      }
+      if (pollCount >= MAX_POLL_ATTEMPTS) {
+        return openAiErrorResponse(
+          `Timed out waiting for file ${fileInfo.name} to become ACTIVE`,
+          502,
+          'server_error',
+        );
+      }
+
+      await sleep(POLL_INTERVAL_MS);
+      pollCount++;
+
+      const pollRes = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/${fileInfo.name}`,
+        {
+          method: 'GET',
+          headers: {
+            'x-goog-api-key': apiKey,
+          },
+        },
+      );
+
+      if (!pollRes.ok) {
+        const errText = await pollRes.text();
+        return openAiErrorResponse(
+          `Upstream file poll failed (${pollRes.status}): ${truncateDetail(errText, apiKey)}`,
+          502,
+          'server_error',
+        );
+      }
+
+      const pollJson = await pollRes.json();
+      const updated = normalizeUploadedFile(pollJson);
+      if (updated) {
+        fileInfo = {
+          ...fileInfo,
+          ...updated,
+          mimeType: updated.mimeType || fileInfo.mimeType || mime,
+        };
+      }
+    }
+
+    const effectiveMime = fileInfo.mimeType || mime;
+    const interactionPayload: Record<string, unknown> = {
       model: 'gemini-transcribe-1',
-      input: [{ type: 'audio', uri: fileInfo.uri, mime_type: fileInfo.mimeType || mime }],
-      generation_config: { transcription_config: { language_codes: ['zh-CN'], mode: { type: 'verbatim', timestamp_granularities: ['word'] } } },
-    });
-    let res: Response | null = null;
-    for (let attempt = 0; attempt <= 3; attempt++) {
-      res = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
-        method: 'POST',
-        headers: { 'x-goog-api-key': apiKey, 'Content-Type': 'application/json' },
-        body,
-      });
-      if (res.status !== 429 && res.status !== 503) break;
-      if (attempt < 3) await sleep([1000, 2000, 4000][attempt]);
+      input: [
+        {
+          type: 'audio',
+          uri: fileInfo.uri,
+          mime_type: effectiveMime,
+        },
+      ],
+      generation_config: {
+        transcription_config: {
+          language_codes: ['zh-CN'],
+          mode: {
+            type: 'verbatim',
+            timestamp_granularities: ['word'],
+          },
+        },
+      },
+    };
+
+    if (wantsAsync) {
+      interactionPayload.background = true;
+      interactionPayload.store = true;
     }
-    if (!res || !res.ok) {
-      const code = res ? res.status : 502;
-      const text = res ? await res.text() : 'No response from interactions';
-      return errRes(`Upstream transcription failed (${code}): ${redact(text, apiKey)}`, 502, 'server_error');
+
+    const interactionBody = JSON.stringify(interactionPayload);
+
+    let interactRes: Response | null = null;
+    for (let attempt = 0; attempt <= BACKOFFS_MS.length; attempt++) {
+      interactRes = await fetch(
+        'https://generativelanguage.googleapis.com/v1beta/interactions',
+        {
+          method: 'POST',
+          headers: {
+            'x-goog-api-key': apiKey,
+            'Content-Type': 'application/json',
+          },
+          body: interactionBody,
+        },
+      );
+
+      const shouldRetry = interactRes.status === 429 || interactRes.status === 503;
+      if (!shouldRetry) {
+        break;
+      }
+      if (attempt < BACKOFFS_MS.length) {
+        await sleep(BACKOFFS_MS[attempt]);
+      }
     }
-    const { transcript, words } = parseTranscribeResponse(await res.json());
+
+    if (!interactRes || !interactRes.ok) {
+      const statusCode = interactRes ? interactRes.status : 502;
+      const errText = interactRes ? await interactRes.text() : 'No response from interactions';
+      return openAiErrorResponse(
+        `Upstream transcription failed (${statusCode}): ${truncateDetail(errText, apiKey)}`,
+        502,
+        'server_error',
+      );
+    }
+
+    const interactJson = await interactRes.json();
+
+    if (wantsAsync) {
+      const interactionId = parseInteractionId(interactJson);
+      if (!interactionId) {
+        return openAiErrorResponse(
+          'Upstream async interaction response missing id',
+          502,
+          'server_error',
+        );
+      }
+
+      const jobId = crypto.randomUUID();
+      await env.DUANOS_KV.put(
+        asrKvKey(jobId),
+        JSON.stringify({
+          interaction_id: interactionId,
+          created_at: new Date().toISOString(),
+        }),
+        { expirationTtl: ASR_KV_TTL_SECONDS },
+      );
+
+      return new Response(
+        JSON.stringify({
+          id: jobId,
+          status: 'processing',
+        }),
+        {
+          status: 202,
+          headers: {
+            'Content-Type': 'application/json',
+          },
+        },
+      );
+    }
+
+    const { transcript, words } = parseTranscribeResponse(interactJson);
+
     if (responseFormat === 'text') {
-      return new Response(transcript, { status: 200, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
-    }
-    if (responseFormat === 'verbose_json') {
-      const last = words[words.length - 1];
-      const duration = last ? parseOffsetSeconds(last.end_offset ?? last.start_offset) : 0;
-      const segments = words.length ? groupWordsToSegments(words)
-        : transcript ? [{ id: 0, start: 0, end: duration, text: transcript }] : [];
-      return new Response(JSON.stringify({ task: 'transcribe', language: 'zh', duration, text: transcript, segments }), {
-        status: 200, headers: { 'Content-Type': 'application/json' },
+      return new Response(transcript, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+        },
       });
     }
-    return new Response(JSON.stringify({ text: transcript }), {
-      status: 200, headers: { 'Content-Type': 'application/json' },
-    });
+
+    if (responseFormat === 'verbose_json') {
+      let segments = groupWordsToSegments(words);
+      let duration = 0;
+      if (words.length > 0) {
+        const lastWord = words[words.length - 1];
+        const endVal =
+          lastWord.end_offset !== undefined
+            ? parseOffsetSeconds(lastWord.end_offset)
+            : parseOffsetSeconds(lastWord.start_offset);
+        duration = endVal;
+      }
+
+      if (words.length === 0) {
+        if (transcript.length > 0) {
+          segments = [{ id: 0, start: 0, end: duration || 0, text: transcript }];
+        } else {
+          segments = [];
+        }
+      }
+
+      return new Response(
+        JSON.stringify({
+          task: 'transcribe',
+          language: 'zh',
+          duration,
+          text: transcript,
+          segments,
+        }),
+        {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json',
+          },
+        },
+      );
+    }
+
+    return new Response(
+      JSON.stringify({
+        text: transcript,
+      }),
+      {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json',
+        },
+      },
+    );
   } catch (err) {
-    return errRes(`Upstream error: ${redact(err instanceof Error ? err.message : String(err), apiKey)}`, 502, 'server_error');
+    const message = err instanceof Error ? err.message : String(err);
+    return openAiErrorResponse(
+      `Upstream error: ${truncateDetail(message, apiKey)}`,
+      502,
+      'server_error',
+    );
   }
 }
