@@ -103,13 +103,12 @@ export async function onRequest(context: PagesContext): Promise<Response> {
   const fileName = typeof fileObj.name === 'string' ? fileObj.name : '';
   const rawType = typeof fileObj.type === 'string' ? fileObj.type.trim() : '';
   let mime: string | null = null;
-  if (rawType) {
-    if (!isSupportedMime(rawType)) return errRes('Unsupported audio format', 400);
+  if (rawType && isSupportedMime(rawType)) {
     mime = rawType.split(';')[0].trim().toLowerCase();
   } else {
     const inferred = mimeFromFilename(fileName);
-    if (!inferred || !isSupportedMime(inferred)) return errRes('Unsupported audio format', 400);
-    mime = inferred;
+    if (inferred && isSupportedMime(inferred)) mime = inferred;
+    else return errRes('Unsupported audio format', 400);
   }
   const rfRaw = form.get('response_format');
   const responseFormat = typeof rfRaw === 'string' && rfRaw.trim() ? rfRaw.trim().toLowerCase() : 'json';
