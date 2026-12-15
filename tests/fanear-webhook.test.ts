@@ -140,7 +140,9 @@ describe('versionMs (rev3: hash never orders)', () => {
     const r2 = await handleFanearWebhook(ctx(req(older), env), { bridgeOptions: { fetchFn } });
     const j2 = await r2.json();
     assert.equal(j2.results[0].outcome, 'stale');
-    assert.equal(j2.results[0].status, 409);
+    assert.equal(j2.results[0].status, 200);
+    assert.equal(j2.results[0].ok, true);
+    assert.equal(r2.status, 200);
     assert.equal(fetchFn.calls(), 1);
   });
 
