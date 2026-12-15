@@ -1101,12 +1101,12 @@ export async function handleFanearWebhook(
           normalized.versionMs < stored.versionMs;
 
         if (numRollback || tsRollback) {
-          failed++;
+          duplicates++;
           results.push({
             index: i,
-            ok: false,
+            ok: true,
             outcome: 'stale',
-            status: 409,
+            status: 200,
             retryable: false,
             dedupeId: bridgePayload.dedupeId,
             chunkId: bridgePayload.chunkId,
@@ -1185,7 +1185,11 @@ export async function handleFanearWebhook(
         truncated: normalized.truncated,
       });
     } catch (err) {
-      failed++;
+      if (err instanceof BridgeError && err.status === 409) {
+        duplicates++;
+      } else {
+        failed++;
+      }
       if (err instanceof EventValidationError) {
         results.push({
           index: i,
@@ -1198,10 +1202,10 @@ export async function handleFanearWebhook(
       } else if (err instanceof BridgeError) {
         results.push({
           index: i,
-          ok: false,
+          ok: err.status === 409,
           outcome: err.status === 409 ? 'stale' : 'failed',
-          status: err.status,
-          retryable: err.retryable,
+          status: err.status === 409 ? 200 : err.status,
+          retryable: err.status === 409 ? false : err.retryable,
           error: err.code,
         });
       } else {
