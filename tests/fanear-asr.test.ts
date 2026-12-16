@@ -47,7 +47,11 @@ test('splitSlice halves down to min slice', () => {
     { start: 150, end: 225 },
     { start: 225, end: 300 },
   ]);
-  assert.equal(splitSlice({ start: 0, end: 75 }), null);
+  assert.deepEqual(splitSlice({ start: 0, end: 75 }), [
+    { start: 0, end: 37 },
+    { start: 37, end: 75 },
+  ]);
+  assert.equal(splitSlice({ start: 0, end: 38 }), null);
 });
 
 test('sliceInteractionPayload uses static offsets verbatim', () => {

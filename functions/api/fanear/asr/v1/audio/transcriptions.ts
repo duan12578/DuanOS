@@ -51,7 +51,9 @@ export interface AsrSlice {
 }
 
 export const ASR_SLICE_SECONDS = 300;
-export const ASR_MIN_SLICE_SECONDS = 75;
+// 2026-12-16 实测：75 秒最小片仍有 interaction failed（密集段/多段同时重试突发），
+// 故细切下限降到 38 秒，配合 [id].ts 最小片多次重试自动恢复，不靠用户手动重试。
+export const ASR_MIN_SLICE_SECONDS = 38;
 export const ASR_ASSUMED_DURATION_SECONDS = 900;
 
 export function initialSlicePlan(

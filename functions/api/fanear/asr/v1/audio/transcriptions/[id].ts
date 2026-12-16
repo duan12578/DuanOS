@@ -31,7 +31,7 @@ interface AsrJobRecord {
 
 const ASR_KV_TTL_SECONDS = 86400;
 const MAX_ATTEMPTS = 3;
-const MAX_SLICE_ATTEMPTS = 2;
+const MAX_SLICE_ATTEMPTS = 4;
 
 function processingResponse(id: string): Response {
   return new Response(JSON.stringify({ id, status: 'processing' }), {
