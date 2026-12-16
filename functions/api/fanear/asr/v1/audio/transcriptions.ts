@@ -43,6 +43,69 @@ export function asrKvKey(id: string): string {
   return `asr:${id}`;
 }
 
+// 自动切片：15 分钟密集段整段提交会被 Gemini 以 interaction failed 拒绝，
+// 默认切 3x300 秒逐段提交，子段失败再细切，用户无需手动重试。
+export interface AsrSlice {
+  start: number;
+  end: number;
+}
+
+export const ASR_SLICE_SECONDS = 300;
+export const ASR_MIN_SLICE_SECONDS = 75;
+export const ASR_ASSUMED_DURATION_SECONDS = 900;
+
+export function initialSlicePlan(
+  durationSeconds = ASR_ASSUMED_DURATION_SECONDS,
+  sliceSeconds = ASR_SLICE_SECONDS,
+): AsrSlice[] {
+  const slices: AsrSlice[] = [];
+  for (let start = 0; start < durationSeconds; start += sliceSeconds) {
+    slices.push({ start, end: Math.min(durationSeconds, start + sliceSeconds) });
+  }
+  return slices.length > 0 ? slices : [{ start: 0, end: sliceSeconds }];
+}
+
+export function splitSlice(slice: AsrSlice): AsrSlice[] | null {
+  const span = slice.end - slice.start;
+  if (span <= ASR_MIN_SLICE_SECONDS) return null;
+  const mid = slice.start + Math.floor(span / 2);
+  return [
+    { start: slice.start, end: mid },
+    { start: mid, end: slice.end },
+  ];
+}
+
+export function sliceInteractionPayload(
+  fileUri: string,
+  mimeType: string,
+  slice: AsrSlice,
+): Record<string, unknown> {
+  return {
+    model: 'gemini-transcribe-1',
+    background: true,
+    store: true,
+    input: [
+      {
+        type: 'audio',
+        uri: fileUri,
+        mime_type: mimeType,
+        processing: {
+          type: 'static',
+          start_offset: `${slice.start}s`,
+          end_offset: `${slice.end}s`,
+        },
+      },
+    ],
+    generation_config: {
+      transcription_config: transcriptionConfigForAttempt(2),
+    },
+  };
+}
+
+export function mergeSliceTexts(texts: string[]): string {
+  return texts.map((t) => t.trim()).filter(Boolean).join('\n');
+}
+
 export function parseInteractionId(json: unknown): string | null {
   if (!json || typeof json !== 'object') return null;
   const obj = json as Record<string, unknown>;
@@ -405,24 +468,22 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     }
 
     const effectiveMime = fileInfo.mimeType || mime;
-    const interactionPayload: Record<string, unknown> = {
-      model: 'gemini-transcribe-1',
-      input: [
-        {
-          type: 'audio',
-          uri: fileInfo.uri,
-          mime_type: effectiveMime,
-        },
-      ],
-      generation_config: {
-        transcription_config: transcriptionConfigForAttempt(1),
-      },
-    };
-
-    if (wantsAsync) {
-      interactionPayload.background = true;
-      interactionPayload.store = true;
-    }
+    const slicePlan = initialSlicePlan();
+    const interactionPayload: Record<string, unknown> = wantsAsync
+      ? sliceInteractionPayload(fileInfo.uri, effectiveMime, slicePlan[0])
+      : {
+          model: 'gemini-transcribe-1',
+          input: [
+            {
+              type: 'audio',
+              uri: fileInfo.uri,
+              mime_type: effectiveMime,
+            },
+          ],
+          generation_config: {
+            transcription_config: transcriptionConfigForAttempt(1),
+          },
+        };
 
     const interactionBody = JSON.stringify(interactionPayload);
 
@@ -479,6 +540,10 @@ export async function onRequest(context: PagesContext): Promise<Response> {
           file_uri: fileInfo.uri,
           mime_type: effectiveMime,
           attempts: 1,
+          slices: slicePlan,
+          slice_index: 0,
+          slice_attempts: 1,
+          texts: [],
           created_at: new Date().toISOString(),
         }),
         { expirationTtl: ASR_KV_TTL_SECONDS },

@@ -4,12 +4,16 @@ import {
   asrKvKey,
   authenticate,
   groupWordsToSegments,
+  initialSlicePlan,
   interactionStatus,
+  mergeSliceTexts,
   openAiErrorResponse,
   parseInteractionId,
   parseOffsetSeconds,
-  transcriptionConfigForAttempt,
+  sliceInteractionPayload,
+  splitSlice,
   truncateDetail,
+  type AsrSlice,
 } from '../transcriptions.ts';
 
 interface AsrJobRecord {
@@ -17,11 +21,45 @@ interface AsrJobRecord {
   file_uri?: string;
   mime_type?: string;
   attempts: number;
+  slices?: AsrSlice[];
+  slice_index?: number;
+  slice_attempts?: number;
+  texts?: string[];
   created_at?: string;
 }
 
 const ASR_KV_TTL_SECONDS = 86400;
 const MAX_ATTEMPTS = 3;
+const MAX_SLICE_ATTEMPTS = 2;
+
+function processingResponse(id: string): Response {
+  return new Response(JSON.stringify({ id, status: 'processing' }), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function completedResponse(id: string, text: string, duration: number): Response {
+  return new Response(
+    JSON.stringify({
+      id,
+      status: 'completed',
+      task: 'transcribe',
+      language: 'zh',
+      duration,
+      text,
+      segments: text ? [{ id: 0, start: 0, end: duration, text }] : [],
+    }),
+    { status: 200, headers: { 'Content-Type': 'application/json' } },
+  );
+}
+
+function failedResponse(id: string, message: string): Response {
+  return new Response(
+    JSON.stringify({ id, status: 'failed', error: { message } }),
+    { status: 200, headers: { 'Content-Type': 'application/json' } },
+  );
+}
 
 export async function onRequest(context: PagesContext): Promise<Response> {
   const { request, env } = context;
@@ -31,20 +69,16 @@ export async function onRequest(context: PagesContext): Promise<Response> {
   }
 
   const authErr = await authenticate(request, env);
-  if (authErr) {
-    return authErr;
-  }
+  if (authErr) return authErr;
 
   const ctxWithParams = context as PagesContext & {
     params?: Record<string, string | undefined>;
   };
   const rawId = ctxWithParams.params?.id;
   const id = typeof rawId === 'string' ? rawId.trim() : '';
-
   if (!id) {
     return openAiErrorResponse('Missing transcription job id', 400, 'invalid_request_error');
   }
-
   if (!env.DUANOS_KV) {
     return openAiErrorResponse('Service not configured', 503, 'server_error');
   }
@@ -64,15 +98,19 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       return openAiErrorResponse('Transcription job not found', 404, 'invalid_request_error');
     }
     const rawAttempts = parsed.attempts;
-    const attempts =
-      typeof rawAttempts === 'number' && Number.isInteger(rawAttempts) && rawAttempts >= 1
-        ? rawAttempts
-        : 1;
     job = {
       interaction_id: interactionId,
       file_uri: typeof parsed.file_uri === 'string' ? parsed.file_uri : undefined,
       mime_type: typeof parsed.mime_type === 'string' ? parsed.mime_type : undefined,
-      attempts,
+      attempts:
+        typeof rawAttempts === 'number' && Number.isInteger(rawAttempts) && rawAttempts >= 1
+          ? rawAttempts
+          : 1,
+      slices: Array.isArray(parsed.slices) ? (parsed.slices as AsrSlice[]) : undefined,
+      slice_index: typeof parsed.slice_index === 'number' ? parsed.slice_index : undefined,
+      slice_attempts:
+        typeof parsed.slice_attempts === 'number' ? parsed.slice_attempts : undefined,
+      texts: Array.isArray(parsed.texts) ? (parsed.texts as string[]) : undefined,
       created_at: typeof parsed.created_at === 'string' ? parsed.created_at : undefined,
     };
   } catch {
@@ -84,218 +122,206 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     return openAiErrorResponse('Service not configured', 503, 'server_error');
   }
 
+  const saveJob = async (next: AsrJobRecord): Promise<void> => {
+    await env.DUANOS_KV.put(kvKey, JSON.stringify(next), {
+      expirationTtl: ASR_KV_TTL_SECONDS,
+    });
+  };
+
+  const submitInteraction = async (
+    payload: Record<string, unknown>,
+  ): Promise<string | null> => {
+    try {
+      const res = await fetch(
+        'https://generativelanguage.googleapis.com/v1beta/interactions',
+        {
+          method: 'POST',
+          headers: { 'x-goog-api-key': apiKey, 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+      );
+      if (!res.ok) return null;
+      return parseInteractionId(await res.json());
+    } catch {
+      return null;
+    }
+  };
+
   try {
     const res = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/interactions/${encodeURIComponent(job.interaction_id)}`,
-      {
-        method: 'GET',
-        headers: {
-          'x-goog-api-key': apiKey,
-        },
-      },
+      { method: 'GET', headers: { 'x-goog-api-key': apiKey } },
     );
-
-    if (!res.ok) {
-      return new Response(
-        JSON.stringify({
-          id,
-          status: 'processing',
-        }),
-        {
-          status: 200,
-          headers: {
-            'Content-Type': 'application/json',
-          },
-        },
-      );
-    }
+    if (!res.ok) return processingResponse(id);
 
     const json = await res.json();
     const status = interactionStatus(json);
+    const sliced = Array.isArray(job.slices) && job.slices.length > 0;
 
     if (status === 'completed') {
       const { transcript, words } = parseTranscribeResponse(json);
-      let segments = groupWordsToSegments(words);
-      let duration = 0;
 
-      if (words.length > 0) {
-        const lastWord = words[words.length - 1];
-        duration =
-          lastWord.end_offset !== undefined
-            ? parseOffsetSeconds(lastWord.end_offset)
-            : parseOffsetSeconds(lastWord.start_offset);
-      }
-
-      if (words.length === 0) {
-        if (transcript.length > 0) {
-          segments = [{ id: 0, start: 0, end: duration || 0, text: transcript }];
-        } else {
-          segments = [];
+      if (!sliced) {
+        // 旧版整段任务兼容
+        let segments = groupWordsToSegments(words);
+        let duration = 0;
+        if (words.length > 0) {
+          const lastWord = words[words.length - 1];
+          duration =
+            lastWord.end_offset !== undefined
+              ? parseOffsetSeconds(lastWord.end_offset)
+              : parseOffsetSeconds(lastWord.start_offset);
         }
-      }
-
-      return new Response(
-        JSON.stringify({
-          id,
-          status: 'completed',
-          task: 'transcribe',
-          language: 'zh',
-          duration,
-          text: transcript,
-          segments,
-        }),
-        {
-          status: 200,
-          headers: {
-            'Content-Type': 'application/json',
-          },
-        },
-      );
-    }
-
-    if (status === 'incomplete' || status === 'failed') {
-      if (job.attempts < MAX_ATTEMPTS && job.file_uri) {
-        const nextAttempts = job.attempts + 1;
-        // 先递增 attempts 写 KV 再提交新 interaction：
-        // 若后续 fetch 抛异常或返回非 2xx，本次尝试仍已被计入，下次轮询不会因 attempts 未变而无限重试同一失败状态，从而防止死循环。
-        await env.DUANOS_KV.put(
-          kvKey,
-          JSON.stringify({
-            ...job,
-            attempts: nextAttempts,
-          }),
-          { expirationTtl: ASR_KV_TTL_SECONDS },
-        );
-
-        try {
-          const retryRes = await fetch(
-            'https://generativelanguage.googleapis.com/v1beta/interactions',
-            {
-              method: 'POST',
-              headers: {
-                'x-goog-api-key': apiKey,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({
-                model: 'gemini-transcribe-1',
-                background: true,
-                store: true,
-                input: [
-                  {
-                    type: 'audio',
-                    uri: job.file_uri,
-                    mime_type: job.mime_type || 'audio/mp4',
-                  },
-                ],
-                generation_config: {
-                  transcription_config: transcriptionConfigForAttempt(nextAttempts),
-                },
-              }),
-            },
-          );
-
-          if (retryRes.ok) {
-            const retryJson = await retryRes.json();
-            const newInteractionId = parseInteractionId(retryJson);
-            if (newInteractionId) {
-              await env.DUANOS_KV.put(
-                kvKey,
-                JSON.stringify({
-                  ...job,
-                  interaction_id: newInteractionId,
-                  attempts: nextAttempts,
-                }),
-                { expirationTtl: ASR_KV_TTL_SECONDS },
-              );
-            }
-          }
-        } catch {
-          // Swallow retry submit errors and return processing so client keeps polling
+        if (words.length === 0) {
+          segments = transcript
+            ? [{ id: 0, start: 0, end: duration || 0, text: transcript }]
+            : [];
         }
-
         return new Response(
           JSON.stringify({
             id,
-            status: 'processing',
+            status: 'completed',
+            task: 'transcribe',
+            language: 'zh',
+            duration,
+            text: transcript,
+            segments,
           }),
-          {
-            status: 200,
-            headers: {
-              'Content-Type': 'application/json',
-            },
-          },
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
 
+      const slices = job.slices as AsrSlice[];
+      const index = job.slice_index ?? 0;
+      const texts = [...(job.texts ?? []), transcript];
+      const nextIndex = index + 1;
+
+      if (nextIndex >= slices.length) {
+        const duration = slices[slices.length - 1]?.end ?? 0;
+        return completedResponse(id, mergeSliceTexts(texts), duration);
+      }
+
+      // 提交下一切片；提交失败也先落盘进度，下次轮询凭 slice_attempts 重提
+      const nextInteractionId = job.file_uri
+        ? await submitInteraction(
+            sliceInteractionPayload(
+              job.file_uri,
+              job.mime_type || 'audio/mp4',
+              slices[nextIndex],
+            ),
+          )
+        : null;
+      await saveJob({
+        ...job,
+        interaction_id: nextInteractionId ?? job.interaction_id,
+        slice_index: nextIndex,
+        slice_attempts: nextInteractionId ? 1 : 0,
+        texts,
+      });
+      return processingResponse(id);
+    }
+
+    if (status === 'incomplete' || status === 'failed' || status === 'cancelled') {
       const rawErr =
         json && typeof json === 'object' && 'error' in json
           ? JSON.stringify((json as Record<string, unknown>).error)
           : `interaction ${status}`;
 
-      return new Response(
-        JSON.stringify({
-          id,
-          status: 'failed',
-          error: {
-            message: truncateDetail(rawErr, apiKey),
-          },
-        }),
-        {
-          status: 200,
-          headers: {
-            'Content-Type': 'application/json',
-          },
-        },
+      if (!sliced) {
+        // 旧版整段任务：失败后自动转入切片流程，不再整段降级重试
+        if (job.file_uri && job.attempts < MAX_ATTEMPTS) {
+          const slices = initialSlicePlan();
+          const nextInteractionId = await submitInteraction(
+            sliceInteractionPayload(job.file_uri, job.mime_type || 'audio/mp4', slices[0]),
+          );
+          await saveJob({
+            ...job,
+            interaction_id: nextInteractionId ?? job.interaction_id,
+            attempts: job.attempts + 1,
+            slices,
+            slice_index: 0,
+            slice_attempts: nextInteractionId ? 1 : 0,
+            texts: [],
+          });
+          return processingResponse(id);
+        }
+        return failedResponse(id, truncateDetail(rawErr, apiKey));
+      }
+
+      const slices = [...(job.slices as AsrSlice[])];
+      const index = job.slice_index ?? 0;
+      const current = slices[index];
+      const sliceAttempts = job.slice_attempts ?? 1;
+
+      // 失败摘要落独立 KV 键，避免与任务记录读改写互相覆盖
+      try {
+        await env.DUANOS_KV.put(
+          `asr-fail:${id}:${current ? `${current.start}-${current.end}` : 'unknown'}:${Date.now()}`,
+          JSON.stringify({
+            job_id: id,
+            slice: current ?? null,
+            status,
+            error: truncateDetail(rawErr, apiKey),
+            usage:
+              json && typeof json === 'object' && 'usage' in json
+                ? (json as Record<string, unknown>).usage
+                : undefined,
+            recorded_at: new Date().toISOString(),
+          }),
+          { expirationTtl: ASR_KV_TTL_SECONDS },
+        );
+      } catch {
+        // 摘要落盘失败不阻断自动恢复
+      }
+
+      if (!job.file_uri || !current) {
+        return failedResponse(id, truncateDetail(rawErr, apiKey));
+      }
+
+      // 先细切（300->150->75），切到最小仍失败再同段重试，全部自动完成
+      const halves = splitSlice(current);
+      let nextSlices = slices;
+      if (halves) {
+        nextSlices = [...slices.slice(0, index), ...halves, ...slices.slice(index + 1)];
+      } else if (sliceAttempts >= MAX_SLICE_ATTEMPTS) {
+        return failedResponse(id, truncateDetail(rawErr, apiKey));
+      }
+
+      const target = nextSlices[index];
+      const nextInteractionId = await submitInteraction(
+        sliceInteractionPayload(job.file_uri, job.mime_type || 'audio/mp4', target),
       );
+      await saveJob({
+        ...job,
+        interaction_id: nextInteractionId ?? job.interaction_id,
+        slices: nextSlices,
+        slice_index: index,
+        slice_attempts: nextInteractionId
+          ? halves
+            ? 1
+            : sliceAttempts + 1
+          : 0,
+      });
+      return processingResponse(id);
     }
 
-    if (status === 'cancelled') {
-      const rawErr =
-        json && typeof json === 'object' && 'error' in json
-          ? JSON.stringify((json as Record<string, unknown>).error)
-          : `interaction ${status}`;
-
-      return new Response(
-        JSON.stringify({
-          id,
-          status: 'failed',
-          error: {
-            message: truncateDetail(rawErr, apiKey),
-          },
-        }),
-        {
-          status: 200,
-          headers: {
-            'Content-Type': 'application/json',
-          },
-        },
-      );
+    // slice_attempts=0 表示上次提交下一切片失败，借本次轮询自动重提
+    if (sliced && (job.slice_attempts ?? 1) === 0 && job.file_uri) {
+      const slices = job.slices as AsrSlice[];
+      const index = job.slice_index ?? 0;
+      const current = slices[index];
+      if (current) {
+        const nextInteractionId = await submitInteraction(
+          sliceInteractionPayload(job.file_uri, job.mime_type || 'audio/mp4', current),
+        );
+        if (nextInteractionId) {
+          await saveJob({ ...job, interaction_id: nextInteractionId, slice_attempts: 1 });
+        }
+      }
     }
 
-    return new Response(
-      JSON.stringify({
-        id,
-        status: 'processing',
-      }),
-      {
-        status: 200,
-        headers: {
-          'Content-Type': 'application/json',
-        },
-      },
-    );
+    return processingResponse(id);
   } catch {
-    return new Response(
-      JSON.stringify({
-        id,
-        status: 'processing',
-      }),
-      {
-        status: 200,
-        headers: {
-          'Content-Type': 'application/json',
-        },
-      },
-    );
+    return processingResponse(id);
   }
 }
