@@ -51,7 +51,9 @@ export interface AsrSlice {
 }
 
 export const ASR_SLICE_SECONDS = 300;
-export const ASR_MIN_SLICE_SECONDS = 75;
+// 2026-12-16 实测：75 秒最小片仍有 interaction failed（密集段/多段同时重试突发），
+// 故细切下限降到 38 秒，配合 [id].ts 最小片多次重试自动恢复，不靠用户手动重试。
+export const ASR_MIN_SLICE_SECONDS = 38;
 export const ASR_ASSUMED_DURATION_SECONDS = 900;
 
 export function initialSlicePlan(
@@ -63,6 +65,162 @@ export function initialSlicePlan(
     slices.push({ start, end: Math.min(durationSeconds, start + sliceSeconds) });
   }
   return slices.length > 0 ? slices : [{ start: 0, end: sliceSeconds }];
+}
+
+// 短段（如 10 秒尾段）若按 900 秒假设切片，end_offset 超出实际时长会被
+// Gemini 拒绝而 failed。故先从容器头解析实际时长，解析不了才回退 900 秒。
+export function probeAudioDurationSeconds(
+  bytes: Uint8Array,
+  mimeType?: string,
+): number | null {
+  try {
+    const mime = (mimeType ?? '').toLowerCase();
+    let duration: number | null = null;
+    if (mime.includes('wav') || isRiffWave(bytes)) {
+      duration = probeWavDurationSeconds(bytes);
+    }
+    if (duration === null && (mime.includes('mp4') || mime.includes('m4a') || !mime)) {
+      duration = probeMp4DurationSeconds(bytes);
+    }
+    if (duration === null && !mime) {
+      duration = probeWavDurationSeconds(bytes);
+    }
+    if (duration === null || !Number.isFinite(duration) || duration <= 0 || duration > 86400) {
+      return null;
+    }
+    return duration;
+  } catch {
+    return null;
+  }
+}
+
+function isRiffWave(bytes: Uint8Array): boolean {
+  return (
+    bytes.length >= 12 &&
+    asciiAt(bytes, 0, 4) === 'RIFF' &&
+    asciiAt(bytes, 8, 4) === 'WAVE'
+  );
+}
+
+function asciiAt(bytes: Uint8Array, offset: number, length: number): string {
+  let s = '';
+  for (let i = 0; i < length; i++) s += String.fromCharCode(bytes[offset + i] ?? 0);
+  return s;
+}
+
+function u32be(bytes: Uint8Array, offset: number): number {
+  return (
+    ((bytes[offset] ?? 0) * 0x1000000 +
+      ((bytes[offset + 1] ?? 0) << 16) +
+      ((bytes[offset + 2] ?? 0) << 8) +
+      (bytes[offset + 3] ?? 0)) >>>
+    0
+  );
+}
+
+function u32le(bytes: Uint8Array, offset: number): number {
+  return (
+    ((bytes[offset] ?? 0) |
+      ((bytes[offset + 1] ?? 0) << 8) |
+      ((bytes[offset + 2] ?? 0) << 16) |
+      ((bytes[offset + 3] ?? 0) << 24)) >>>
+    0
+  );
+}
+
+// WAV: fmt chunk 的 byteRate + data chunk 大小 => 时长 = dataSize / byteRate
+function probeWavDurationSeconds(bytes: Uint8Array): number | null {
+  if (!isRiffWave(bytes)) return null;
+  let byteRate = 0;
+  let dataSize: number | null = null;
+  let offset = 12;
+  while (offset + 8 <= bytes.length) {
+    const chunkId = asciiAt(bytes, offset, 4);
+    const chunkSize = u32le(bytes, offset + 4);
+    const body = offset + 8;
+    if (chunkId === 'fmt ' && chunkSize >= 16 && body + 16 <= bytes.length) {
+      byteRate = u32le(bytes, body + 8);
+    } else if (chunkId === 'data') {
+      // 流式录音可能写 0xFFFFFFFF 占位，此时以文件剩余字节为准
+      dataSize =
+        chunkSize === 0xffffffff ? bytes.length - body : Math.min(chunkSize, bytes.length - body);
+      break;
+    }
+    if (chunkSize === 0xffffffff) break;
+    offset = body + chunkSize + (chunkSize % 2);
+  }
+  if (!byteRate || dataSize === null || dataSize <= 0) return null;
+  return dataSize / byteRate;
+}
+
+// MP4/M4A: moov/mvhd（或 trak/mdia/mdhd）的 timescale + duration
+function probeMp4DurationSeconds(bytes: Uint8Array): number | null {
+  const mvhd = findBox(bytes, 0, bytes.length, ['moov', 'mvhd']);
+  const fromMvhd = mvhd ? durationFromMvhdLike(bytes, mvhd) : null;
+  if (fromMvhd !== null) return fromMvhd;
+  const mdhd = findBox(bytes, 0, bytes.length, ['moov', 'trak', 'mdia', 'mdhd']);
+  return mdhd ? durationFromMvhdLike(bytes, mdhd) : null;
+}
+
+interface BoxRange {
+  bodyStart: number;
+  bodyEnd: number;
+}
+
+function findBox(
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+  path: string[],
+): BoxRange | null {
+  let offset = start;
+  while (offset + 8 <= end && offset + 8 <= bytes.length) {
+    let size = u32be(bytes, offset);
+    const type = asciiAt(bytes, offset + 4, 4);
+    let headerSize = 8;
+    if (size === 1) {
+      // 64 位 largesize；录音文件不会超过 2^53，取高低 32 位合成
+      if (offset + 16 > bytes.length) return null;
+      size = u32be(bytes, offset + 8) * 0x100000000 + u32be(bytes, offset + 12);
+      headerSize = 16;
+    } else if (size === 0) {
+      size = end - offset; // box 延伸到父容器末尾
+    }
+    if (size < headerSize) return null;
+    const bodyStart = offset + headerSize;
+    const bodyEnd = Math.min(end, offset + size, bytes.length);
+    if (type === path[0]) {
+      if (path.length === 1) return { bodyStart, bodyEnd };
+      const nested = findBox(bytes, bodyStart, bodyEnd, path.slice(1));
+      if (nested) return nested;
+      // 同名容器可能有多个（如多条 trak），继续找下一个
+    }
+    offset += size;
+  }
+  return null;
+}
+
+function durationFromMvhdLike(bytes: Uint8Array, box: BoxRange): number | null {
+  const { bodyStart, bodyEnd } = box;
+  if (bodyStart + 4 > bodyEnd) return null;
+  const version = bytes[bodyStart];
+  let timescale: number;
+  let duration: number;
+  if (version === 1) {
+    // version/flags(4) creation(8) modification(8) timescale(4) duration(8)
+    if (bodyStart + 32 > bodyEnd) return null;
+    timescale = u32be(bytes, bodyStart + 20);
+    duration = u32be(bytes, bodyStart + 24) * 0x100000000 + u32be(bytes, bodyStart + 28);
+  } else if (version === 0) {
+    // version/flags(4) creation(4) modification(4) timescale(4) duration(4)
+    if (bodyStart + 20 > bodyEnd) return null;
+    timescale = u32be(bytes, bodyStart + 12);
+    duration = u32be(bytes, bodyStart + 16);
+  } else {
+    return null;
+  }
+  if (!timescale || !duration) return null;
+  return duration / timescale;
 }
 
 export function splitSlice(slice: AsrSlice): AsrSlice[] | null {
@@ -468,7 +626,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     }
 
     const effectiveMime = fileInfo.mimeType || mime;
-    const slicePlan = initialSlicePlan();
+    const probedDuration = probeAudioDurationSeconds(new Uint8Array(audioBuffer), effectiveMime);
+    const slicePlan = initialSlicePlan(probedDuration ?? ASR_ASSUMED_DURATION_SECONDS);
     const interactionPayload: Record<string, unknown> = wantsAsync
       ? sliceInteractionPayload(fileInfo.uri, effectiveMime, slicePlan[0])
       : {
@@ -541,6 +700,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
           mime_type: effectiveMime,
           attempts: 1,
           slices: slicePlan,
+          duration_seconds: probedDuration ?? undefined,
           slice_index: 0,
           slice_attempts: 1,
           texts: [],
