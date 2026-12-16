@@ -22,6 +22,7 @@ interface AsrJobRecord {
   mime_type?: string;
   attempts: number;
   slices?: AsrSlice[];
+  duration_seconds?: number;
   slice_index?: number;
   slice_attempts?: number;
   texts?: string[];
@@ -107,6 +108,10 @@ export async function onRequest(context: PagesContext): Promise<Response> {
           ? rawAttempts
           : 1,
       slices: Array.isArray(parsed.slices) ? (parsed.slices as AsrSlice[]) : undefined,
+      duration_seconds:
+        typeof parsed.duration_seconds === 'number' && parsed.duration_seconds > 0
+          ? parsed.duration_seconds
+          : undefined,
       slice_index: typeof parsed.slice_index === 'number' ? parsed.slice_index : undefined,
       slice_attempts:
         typeof parsed.slice_attempts === 'number' ? parsed.slice_attempts : undefined,
@@ -230,7 +235,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       if (!sliced) {
         // 旧版整段任务：失败后自动转入切片流程，不再整段降级重试
         if (job.file_uri && job.attempts < MAX_ATTEMPTS) {
-          const slices = initialSlicePlan();
+          const slices = initialSlicePlan(job.duration_seconds);
           const nextInteractionId = await submitInteraction(
             sliceInteractionPayload(job.file_uri, job.mime_type || 'audio/mp4', slices[0]),
           );

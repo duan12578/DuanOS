@@ -60,3 +60,68 @@ test('sliceInteractionPayload uses static offsets verbatim', () => {
 test('mergeSliceTexts joins non-empty', () => {
   assert.equal(mergeSliceTexts([' 甲 ', '', '乙']), '甲\n乙');
 });
+
+// --- 短段切片修复：按容器实际时长切片 ---
+import { probeAudioDurationSeconds } from '../functions/api/fanear/asr/v1/audio/transcriptions.ts';
+
+function box(type: string, body: Uint8Array): Uint8Array {
+  const out = new Uint8Array(8 + body.length);
+  new DataView(out.buffer).setUint32(0, out.length);
+  out.set(new TextEncoder().encode(type), 4);
+  out.set(body, 8);
+  return out;
+}
+function concat(...parts: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let o = 0;
+  for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
+function mvhdV0(timescale: number, duration: number): Uint8Array {
+  const body = new Uint8Array(20);
+  const dv = new DataView(body.buffer);
+  dv.setUint32(12, timescale); dv.setUint32(16, duration);
+  return box('mvhd', body);
+}
+function mvhdV1(timescale: number, duration: number): Uint8Array {
+  const body = new Uint8Array(32);
+  const dv = new DataView(body.buffer);
+  body[0] = 1;
+  dv.setUint32(20, timescale); dv.setUint32(28, duration);
+  return box('mvhd', body);
+}
+
+test('probeAudioDurationSeconds parses m4a mvhd v0 short tail', () => {
+  const m4a = concat(box('ftyp', new TextEncoder().encode('M4A ')), box('moov', mvhdV0(1000, 10250)));
+  assert.equal(probeAudioDurationSeconds(m4a, 'audio/mp4'), 10.25);
+  assert.deepEqual(initialSlicePlan(probeAudioDurationSeconds(m4a, 'audio/mp4') ?? undefined),
+    [{ start: 0, end: 10.25 }]);
+});
+
+test('probeAudioDurationSeconds parses mvhd v1 and 900s segment', () => {
+  const m4a = box('moov', mvhdV1(600, 540000));
+  assert.equal(probeAudioDurationSeconds(m4a, 'audio/mp4'), 900);
+  assert.equal(initialSlicePlan(900).length, 3);
+});
+
+test('probeAudioDurationSeconds parses wav byte rate', () => {
+  const fmt = new Uint8Array(16);
+  const dv = new DataView(fmt.buffer);
+  dv.setUint16(0, 1, true); dv.setUint16(2, 1, true);
+  dv.setUint32(4, 16000, true); dv.setUint32(8, 32000, true); // byteRate
+  const data = new Uint8Array(32000 * 10);
+  const riffBody = concat(new TextEncoder().encode('WAVE'),
+    (() => { const c = new Uint8Array(8 + 16); c.set(new TextEncoder().encode('fmt ')); new DataView(c.buffer).setUint32(4, 16, true); c.set(fmt, 8); return c; })(),
+    (() => { const c = new Uint8Array(8 + data.length); c.set(new TextEncoder().encode('data')); new DataView(c.buffer).setUint32(4, data.length, true); c.set(data, 8); return c; })());
+  const wav = new Uint8Array(8 + riffBody.length);
+  wav.set(new TextEncoder().encode('RIFF'));
+  new DataView(wav.buffer).setUint32(4, riffBody.length, true);
+  wav.set(riffBody, 8);
+  assert.equal(probeAudioDurationSeconds(wav, 'audio/wav'), 10);
+});
+
+test('probeAudioDurationSeconds returns null on garbage (fallback 900)', () => {
+  assert.equal(probeAudioDurationSeconds(new Uint8Array([1, 2, 3]), 'audio/mp4'), null);
+  assert.equal(probeAudioDurationSeconds(new Uint8Array(64), 'audio/wav'), null);
+  assert.equal(initialSlicePlan(undefined).length, 3);
+});
