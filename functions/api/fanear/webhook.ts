@@ -19,8 +19,6 @@ import {
 
 export const MAX_REQUEST_BYTES = 1_000_000;
 export const MAX_EVENTS_PER_REQUEST = 100;
-export const RATE_LIMIT_WINDOW_SECONDS = 60;
-export const RATE_LIMIT_MAX_REQUESTS = 60;
 export const MIN_WEBHOOK_SECRET_LENGTH = 32;
 
 export const MAX_CHUNK_ID_LENGTH = 256;
@@ -81,7 +79,6 @@ export interface FanearWebhookResponse {
 export interface WebhookRuntimeOptions {
   nowMs?: () => number;
   bridgeOptions?: CallBridgeOptions;
-  rateLimitMax?: number;
 }
 
 interface StoredVersionRecord {
@@ -261,37 +258,6 @@ async function readBodyWithByteLimit(request: Request, maxBytes: number): Promis
     offset += chunk.byteLength;
   }
   return result;
-}
-
-async function enforceRateLimit(
-  kv: KVNamespace,
-  request: Request,
-  nowMs: number,
-  maxRequests: number,
-): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
-  const rawIp = request.headers.get('CF-Connecting-IP')?.trim() || 'global';
-  const ipHash = (await sha256Hex(rawIp)).slice(0, 16);
-  const windowSeconds = RATE_LIMIT_WINDOW_SECONDS;
-  const bucket = Math.floor(nowMs / (windowSeconds * 1000));
-  const key = `fanear:rl:${ipHash}:${bucket}`;
-
-  const currentRaw = await kv.get(key, 'text');
-  const currentCount = currentRaw ? Number.parseInt(currentRaw, 10) : 0;
-  const validCount = Number.isFinite(currentCount) && currentCount > 0 ? currentCount : 0;
-
-  if (validCount >= maxRequests) {
-    const elapsedSeconds = Math.floor((nowMs % (windowSeconds * 1000)) / 1000);
-    return {
-      allowed: false,
-      retryAfterSeconds: Math.max(1, windowSeconds - elapsedSeconds),
-    };
-  }
-
-  await kv.put(key, String(validCount + 1), {
-    expirationTtl: Math.max(60, windowSeconds * 2),
-  });
-
-  return { allowed: true, retryAfterSeconds: 0 };
 }
 
 export function parseTimestampMs(value: unknown): number | null {
@@ -946,7 +912,6 @@ export async function handleFanearWebhook(
   const kv = env.DUANOS_KV as unknown as KVNamespace;
 
   const nowMs = (runtime.nowMs ?? Date.now)();
-  const maxRequests = runtime.rateLimitMax ?? RATE_LIMIT_MAX_REQUESTS;
 
   // Debug capture for real FanEar pushes: FanEar only shows the HTTP status,
   // so a 400 from the phone cannot be diagnosed from its screen. Failed
@@ -965,18 +930,8 @@ export async function handleFanearWebhook(
     }
   };
 
-  try {
-    const rate = await enforceRateLimit(kv, request, nowMs, maxRequests);
-    if (!rate.allowed) {
-      return jsonResponse(
-        { ok: false, error: 'RATE_LIMITED' },
-        429,
-        { 'Retry-After': String(rate.retryAfterSeconds) },
-      );
-    }
-  } catch {
-    return jsonResponse({ ok: false, error: 'RATE_LIMIT_UNAVAILABLE' }, 503);
-  }
+  // 不再用 KV 做每请求限流计数：单用户 + Bearer 鉴权已足够，计数 put
+  // 每请求写一次 KV，白占免费档每日 1000 次写入配额（2026-12-17 超限排查）。
 
   const contentLengthHeader = request.headers.get('Content-Length');
   if (contentLengthHeader !== null) {

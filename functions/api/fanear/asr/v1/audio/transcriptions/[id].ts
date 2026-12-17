@@ -25,6 +25,8 @@ interface AsrJobRecord {
   duration_seconds?: number;
   slice_index?: number;
   slice_attempts?: number;
+  fail_count?: number;
+  last_error?: string;
   texts?: string[];
   created_at?: string;
 }
@@ -32,6 +34,8 @@ interface AsrJobRecord {
 const ASR_KV_TTL_SECONDS = 86400;
 const MAX_ATTEMPTS = 3;
 const MAX_SLICE_ATTEMPTS = 4;
+// 单任务失败总上限：防止上游持续拒绝时轮询无限重试烧 KV 写入配额
+const MAX_JOB_FAILURES = 30;
 
 function processingResponse(id: string): Response {
   return new Response(JSON.stringify({ id, status: 'processing' }), {
@@ -115,6 +119,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       slice_index: typeof parsed.slice_index === 'number' ? parsed.slice_index : undefined,
       slice_attempts:
         typeof parsed.slice_attempts === 'number' ? parsed.slice_attempts : undefined,
+      fail_count: typeof parsed.fail_count === 'number' ? parsed.fail_count : undefined,
+      last_error: typeof parsed.last_error === 'string' ? parsed.last_error : undefined,
       texts: Array.isArray(parsed.texts) ? (parsed.texts as string[]) : undefined,
       created_at: typeof parsed.created_at === 'string' ? parsed.created_at : undefined,
     };
@@ -257,55 +263,42 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       const index = job.slice_index ?? 0;
       const current = slices[index];
       const sliceAttempts = job.slice_attempts ?? 1;
+      const failCount = (job.fail_count ?? 0) + 1;
+      const lastError = truncateDetail(rawErr, apiKey);
 
-      // 失败摘要落独立 KV 键，避免与任务记录读改写互相覆盖
-      try {
-        await env.DUANOS_KV.put(
-          `asr-fail:${id}:${current ? `${current.start}-${current.end}` : 'unknown'}:${Date.now()}`,
-          JSON.stringify({
-            job_id: id,
-            slice: current ?? null,
-            status,
-            error: truncateDetail(rawErr, apiKey),
-            usage:
-              json && typeof json === 'object' && 'usage' in json
-                ? (json as Record<string, unknown>).usage
-                : undefined,
-            recorded_at: new Date().toISOString(),
-          }),
-          { expirationTtl: ASR_KV_TTL_SECONDS },
-        );
-      } catch {
-        // 摘要落盘失败不阻断自动恢复
+      if (!job.file_uri || !current || failCount > MAX_JOB_FAILURES) {
+        return failedResponse(id, lastError);
       }
 
-      if (!job.file_uri || !current) {
-        return failedResponse(id, truncateDetail(rawErr, apiKey));
-      }
-
-      // 先细切（300->150->75），切到最小仍失败再同段重试，全部自动完成
+      // 先细切（300->150->75->38），切到最小仍失败再同段重试，全部自动完成。
+      // 失败摘要只存进任务记录（随 saveJob 一次写入），不再单独写 asr-fail 键：
+      // 2026-12-17 失败风暴中 asr-fail 单独键一天写了约 470 次，占满 KV 配额。
       const halves = splitSlice(current);
-      let nextSlices = slices;
-      if (halves) {
-        nextSlices = [...slices.slice(0, index), ...halves, ...slices.slice(index + 1)];
-      } else if (sliceAttempts >= MAX_SLICE_ATTEMPTS) {
-        return failedResponse(id, truncateDetail(rawErr, apiKey));
+      if (!halves && sliceAttempts >= MAX_SLICE_ATTEMPTS) {
+        return failedResponse(id, lastError);
       }
+      const nextSlices = halves
+        ? [...slices.slice(0, index), ...halves, ...slices.slice(index + 1)]
+        : slices;
 
       const target = nextSlices[index];
       const nextInteractionId = await submitInteraction(
         sliceInteractionPayload(job.file_uri, job.mime_type || 'audio/mp4', target),
       );
+      // 提交失败也必须计数并保留原切片：旧逻辑把 slice_attempts 重置为 0，
+      // 上游持续拒绝提交时最小片无限重试、每次轮询写 2 次 KV（单任务曾失败 101 次）。
       await saveJob({
         ...job,
         interaction_id: nextInteractionId ?? job.interaction_id,
-        slices: nextSlices,
+        slices: nextInteractionId ? nextSlices : slices,
         slice_index: index,
         slice_attempts: nextInteractionId
           ? halves
             ? 1
             : sliceAttempts + 1
-          : 0,
+          : sliceAttempts + 1,
+        fail_count: failCount,
+        last_error: lastError,
       });
       return processingResponse(id);
     }
