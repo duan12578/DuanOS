@@ -27,6 +27,8 @@ interface AsrJobRecord {
   slice_attempts?: number;
   fail_count?: number;
   last_error?: string;
+  next_retry_at?: number;
+  completed_text?: string;
   texts?: string[];
   created_at?: string;
 }
@@ -121,6 +123,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         typeof parsed.slice_attempts === 'number' ? parsed.slice_attempts : undefined,
       fail_count: typeof parsed.fail_count === 'number' ? parsed.fail_count : undefined,
       last_error: typeof parsed.last_error === 'string' ? parsed.last_error : undefined,
+      next_retry_at: typeof parsed.next_retry_at === 'number' ? parsed.next_retry_at : undefined,
+      completed_text: typeof parsed.completed_text === 'string' ? parsed.completed_text : undefined,
       texts: Array.isArray(parsed.texts) ? (parsed.texts as string[]) : undefined,
       created_at: typeof parsed.created_at === 'string' ? parsed.created_at : undefined,
     };
@@ -131,6 +135,16 @@ export async function onRequest(context: PagesContext): Promise<Response> {
   const apiKey = env.GEMINI_API_KEY;
   if (!apiKey) {
     return openAiErrorResponse('Service not configured', 503, 'server_error');
+  }
+
+  // 已完成任务直接返回落盘结果，避免 KV 最终一致下重复推进切片/重复提交
+  if (typeof job.completed_text === 'string') {
+    const dur = job.slices?.[job.slices.length - 1]?.end ?? job.duration_seconds ?? 0;
+    return completedResponse(id, job.completed_text, dur);
+  }
+  // 失败退避期内只回 processing，不查上游不重提不写 KV，防重试风暴
+  if (job.next_retry_at && Date.now() < job.next_retry_at) {
+    return processingResponse(id);
   }
 
   const saveJob = async (next: AsrJobRecord): Promise<void> => {
@@ -209,7 +223,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
       if (nextIndex >= slices.length) {
         const duration = slices[slices.length - 1]?.end ?? 0;
-        return completedResponse(id, mergeSliceTexts(texts), duration);
+        const merged = mergeSliceTexts(texts);
+        await saveJob({ ...job, slice_index: nextIndex, texts, completed_text: merged });
+        return completedResponse(id, merged, duration);
       }
 
       // 提交下一切片；提交失败也先落盘进度，下次轮询凭 slice_attempts 重提
@@ -299,6 +315,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
           : sliceAttempts + 1,
         fail_count: failCount,
         last_error: lastError,
+        next_retry_at: Date.now() + Math.min(300_000, 15_000 * 2 ** Math.min(failCount, 5)),
       });
       return processingResponse(id);
     }
