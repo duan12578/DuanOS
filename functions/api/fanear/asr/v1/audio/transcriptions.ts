@@ -18,7 +18,6 @@ interface UploadedFileInfo {
 const MAX_ASR_BYTES = 25 * 1024 * 1024;
 const POLL_INTERVAL_MS = 2000;
 const MAX_POLL_ATTEMPTS = 15;
-const BACKOFFS_MS = [1000, 2000, 4000];
 const GAP_THRESHOLD_SECONDS = 1.0;
 const ASR_KV_TTL_SECONDS = 86400;
 
@@ -41,6 +40,15 @@ export function transcriptionConfigForAttempt(attempt: number): Record<string, u
 
 export function asrKvKey(id: string): string {
   return `asr:${id}`;
+}
+
+export function asrHashKvKey(hash: string): string {
+  return `asr-hash:${hash}`;
+}
+
+export async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', buffer);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 // 自动切片：15 分钟密集段整段提交会被 Gemini 以 interaction failed 拒绝，
@@ -507,6 +515,35 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     return openAiErrorResponse('Service not configured', 503, 'server_error');
   }
 
+  // 音频哈希去重（上传前查）：App 在失败/空文本时反复重交同一段，
+  // 2026-12-18 一天建了 101 个任务打爆免费档与 KV。同一音频已有未终局
+  // 或已完成的任务时直接回原 job id，不再上传、不再新建。
+  let audioHash: string | undefined;
+  if (wantsAsync && env.DUANOS_KV) {
+    audioHash = await sha256Hex(audioBuffer);
+    try {
+      const existingId = await env.DUANOS_KV.get(asrHashKvKey(audioHash));
+      if (existingId) {
+        const existingRaw = await env.DUANOS_KV.get(asrKvKey(existingId));
+        if (existingRaw) {
+          const existing = JSON.parse(existingRaw) as Record<string, unknown>;
+          const done = typeof existing.completed_text === 'string' && existing.completed_text.trim();
+          const fails = typeof existing.fail_count === 'number' ? existing.fail_count : 0;
+          const ageMs = Date.now() - Date.parse(String(existing.created_at ?? ''));
+          // 已完成或 1 小时内未撞失败上限的任务复用；终局失败/过旧才允许新建
+          if (done || (fails <= 12 && ageMs < 3600_000)) {
+            return new Response(
+              JSON.stringify({ id: existingId, status: done ? 'completed' : 'processing' }),
+              { status: 202, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+        }
+      }
+    } catch {
+      // KV 读失败不阻断转写，继续新建
+    }
+  }
+
   try {
     const startRes = await fetch(
       'https://generativelanguage.googleapis.com/upload/v1beta/files',
@@ -646,32 +683,23 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
     const interactionBody = JSON.stringify(interactionPayload);
 
-    let interactRes: Response | null = null;
-    for (let attempt = 0; attempt <= BACKOFFS_MS.length; attempt++) {
-      interactRes = await fetch(
-        'https://generativelanguage.googleapis.com/v1beta/interactions',
-        {
-          method: 'POST',
-          headers: {
-            'x-goog-api-key': apiKey,
-            'Content-Type': 'application/json',
-          },
-          body: interactionBody,
+    // 不在请求内对 429/503 立即重试：配额耗尽时 1/2/4 秒重试只会加剧风暴，
+    // 直接把上游状态回给 App，由其退避后重交（哈希去重保证不重复建任务）。
+    const interactRes: Response = await fetch(
+      'https://generativelanguage.googleapis.com/v1beta/interactions',
+      {
+        method: 'POST',
+        headers: {
+          'x-goog-api-key': apiKey,
+          'Content-Type': 'application/json',
         },
-      );
+        body: interactionBody,
+      },
+    );
 
-      const shouldRetry = interactRes.status === 429 || interactRes.status === 503;
-      if (!shouldRetry) {
-        break;
-      }
-      if (attempt < BACKOFFS_MS.length) {
-        await sleep(BACKOFFS_MS[attempt]);
-      }
-    }
-
-    if (!interactRes || !interactRes.ok) {
-      const statusCode = interactRes ? interactRes.status : 502;
-      const errText = interactRes ? await interactRes.text() : 'No response from interactions';
+    if (!interactRes.ok) {
+      const statusCode = interactRes.status;
+      const errText = await interactRes.text();
       return openAiErrorResponse(
         `Upstream transcription failed (${statusCode}): ${truncateDetail(errText, apiKey)}`,
         502,
@@ -692,22 +720,37 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       }
 
       const jobId = crypto.randomUUID();
-      await env.DUANOS_KV.put(
-        asrKvKey(jobId),
-        JSON.stringify({
-          interaction_id: interactionId,
-          file_uri: fileInfo.uri,
-          mime_type: effectiveMime,
-          attempts: 1,
-          slices: slicePlan,
-          duration_seconds: probedDuration ?? undefined,
-          slice_index: 0,
-          slice_attempts: 1,
-          texts: [],
-          created_at: new Date().toISOString(),
-        }),
-        { expirationTtl: ASR_KV_TTL_SECONDS },
-      );
+      try {
+        await env.DUANOS_KV.put(
+          asrKvKey(jobId),
+          JSON.stringify({
+            interaction_id: interactionId,
+            file_uri: fileInfo.uri,
+            mime_type: effectiveMime,
+            attempts: 1,
+            slices: slicePlan,
+            duration_seconds: probedDuration ?? undefined,
+            slice_index: 0,
+            slice_attempts: 1,
+            texts: [],
+            audio_hash: audioHash,
+            created_at: new Date().toISOString(),
+          }),
+          { expirationTtl: ASR_KV_TTL_SECONDS },
+        );
+      } catch {
+        // KV 写入超限等：回 503 让 App 退避，不要假装已受理
+        return openAiErrorResponse('KV write failed, retry later', 503, 'server_error');
+      }
+      if (audioHash) {
+        try {
+          await env.DUANOS_KV.put(asrHashKvKey(audioHash), jobId, {
+            expirationTtl: ASR_KV_TTL_SECONDS,
+          });
+        } catch {
+          // 去重键写失败不影响本次任务
+        }
+      }
 
       return new Response(
         JSON.stringify({
@@ -724,6 +767,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     }
 
     const { transcript, words } = parseTranscribeResponse(interactJson);
+    if (!transcript.trim()) {
+      return openAiErrorResponse('Upstream returned empty transcript', 502, 'server_error');
+    }
 
     if (responseFormat === 'text') {
       return new Response(transcript, {

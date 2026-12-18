@@ -30,6 +30,8 @@ interface AsrJobRecord {
   next_retry_at?: number;
   completed_text?: string;
   texts?: string[];
+  awaiting_submit?: boolean;
+  audio_hash?: string;
   created_at?: string;
 }
 
@@ -37,7 +39,7 @@ const ASR_KV_TTL_SECONDS = 86400;
 const MAX_ATTEMPTS = 3;
 const MAX_SLICE_ATTEMPTS = 4;
 // 单任务失败总上限：防止上游持续拒绝时轮询无限重试烧 KV 写入配额
-const MAX_JOB_FAILURES = 30;
+const MAX_JOB_FAILURES = 12;
 
 function processingResponse(id: string): Response {
   return new Response(JSON.stringify({ id, status: 'processing' }), {
@@ -126,6 +128,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       next_retry_at: typeof parsed.next_retry_at === 'number' ? parsed.next_retry_at : undefined,
       completed_text: typeof parsed.completed_text === 'string' ? parsed.completed_text : undefined,
       texts: Array.isArray(parsed.texts) ? (parsed.texts as string[]) : undefined,
+      awaiting_submit: parsed.awaiting_submit === true ? true : undefined,
+      audio_hash: typeof parsed.audio_hash === 'string' ? parsed.audio_hash : undefined,
       created_at: typeof parsed.created_at === 'string' ? parsed.created_at : undefined,
     };
   } catch {
@@ -138,7 +142,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
   }
 
   // 已完成任务直接返回落盘结果，避免 KV 最终一致下重复推进切片/重复提交
-  if (typeof job.completed_text === 'string') {
+  if (typeof job.completed_text === 'string' && job.completed_text.trim()) {
     const dur = job.slices?.[job.slices.length - 1]?.end ?? job.duration_seconds ?? 0;
     return completedResponse(id, job.completed_text, dur);
   }
@@ -153,9 +157,11 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     });
   };
 
+  // 提交失败必须带回 HTTP 状态：旧版只回 null，429 配额耗尽与 400 参数错误
+  // 无法区分，排障时看不到上游到底拒绝了什么。
   const submitInteraction = async (
     payload: Record<string, unknown>,
-  ): Promise<string | null> => {
+  ): Promise<{ id: string | null; error?: string }> => {
     try {
       const res = await fetch(
         'https://generativelanguage.googleapis.com/v1beta/interactions',
@@ -165,19 +171,51 @@ export async function onRequest(context: PagesContext): Promise<Response> {
           body: JSON.stringify(payload),
         },
       );
-      if (!res.ok) return null;
-      return parseInteractionId(await res.json());
-    } catch {
-      return null;
+      if (!res.ok) {
+        const detail = truncateDetail(await res.text().catch(() => ''), apiKey);
+        return { id: null, error: `submit HTTP ${res.status}: ${detail}` };
+      }
+      const id = parseInteractionId(await res.json());
+      return id ? { id } : { id: null, error: 'submit response missing id' };
+    } catch (err) {
+      return { id: null, error: `submit error: ${err instanceof Error ? err.message : String(err)}` };
     }
   };
+  const backoffUntil = (failCount: number): number =>
+    Date.now() + Math.min(600_000, 30_000 * 2 ** Math.min(failCount, 5));
 
   try {
+    // awaiting_submit：上一片已完成并落盘、但下一片提交失败。此时绝不能再查
+    // 旧 interaction（它已 completed，会把同一片文本重复拼接并推进切片——
+    // 2026-12-18 实测 3 条完成文本逐片复制多遍）。只重提当前 slice_index。
+    if (job.awaiting_submit && job.file_uri && Array.isArray(job.slices)) {
+      const index = job.slice_index ?? 0;
+      const current = job.slices[index];
+      if (!current) return failedResponse(id, job.last_error ?? 'missing slice');
+      const submitted = await submitInteraction(
+        sliceInteractionPayload(job.file_uri, job.mime_type || 'audio/mp4', current),
+      );
+      if (submitted.id) {
+        await saveJob({ ...job, interaction_id: submitted.id, awaiting_submit: undefined, slice_attempts: 1, next_retry_at: undefined });
+      } else {
+        const failCount = (job.fail_count ?? 0) + 1;
+        if (failCount > MAX_JOB_FAILURES) return failedResponse(id, submitted.error ?? 'submit failed');
+        await saveJob({ ...job, fail_count: failCount, last_error: submitted.error, next_retry_at: backoffUntil(failCount) });
+      }
+      return processingResponse(id);
+    }
+
     const res = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/interactions/${encodeURIComponent(job.interaction_id)}`,
       { method: 'GET', headers: { 'x-goog-api-key': apiKey } },
     );
-    if (!res.ok) return processingResponse(id);
+    if (!res.ok) {
+      const failCount = (job.fail_count ?? 0) + 1;
+      const lastError = `poll HTTP ${res.status}`;
+      if (failCount > MAX_JOB_FAILURES) return failedResponse(id, lastError);
+      await saveJob({ ...job, fail_count: failCount, last_error: lastError, next_retry_at: backoffUntil(failCount) });
+      return processingResponse(id);
+    }
 
     const json = await res.json();
     const status = interactionStatus(json);
@@ -187,6 +225,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       const { transcript, words } = parseTranscribeResponse(json);
 
       if (!sliced) {
+        if (!transcript.trim()) {
+          return failedResponse(id, 'empty transcript');
+        }
         // 旧版整段任务兼容
         let segments = groupWordsToSegments(words);
         let duration = 0;
@@ -218,6 +259,37 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
       const slices = job.slices as AsrSlice[];
       const index = job.slice_index ?? 0;
+      // 空文本不当成功：completed 但 transcript 为空多为上游异常/解析丢失，
+      // 旧逻辑直接拼接并判完成（2026-12-18 实测 2 条空文本 completed）。
+      // 转入失败路径细切/重试；切到最小仍空才判 failed，绝不回空成功。
+      if (!transcript.trim()) {
+        const failCount = (job.fail_count ?? 0) + 1;
+        const lastError = `empty transcript slice ${index} (${slices[index]?.start}-${slices[index]?.end}s)`;
+        const current = slices[index];
+        const halves = current ? splitSlice(current) : null;
+        const sliceAttempts = job.slice_attempts ?? 1;
+        if (!job.file_uri || !current || failCount > MAX_JOB_FAILURES || (!halves && sliceAttempts >= MAX_SLICE_ATTEMPTS)) {
+          return failedResponse(id, lastError);
+        }
+        const nextSlices = halves
+          ? [...slices.slice(0, index), ...halves, ...slices.slice(index + 1)]
+          : slices;
+        const submitted = await submitInteraction(
+          sliceInteractionPayload(job.file_uri, job.mime_type || 'audio/mp4', nextSlices[index]),
+        );
+        await saveJob({
+          ...job,
+          interaction_id: submitted.id ?? job.interaction_id,
+          slices: submitted.id ? nextSlices : slices,
+          awaiting_submit: submitted.id ? undefined : true,
+          slice_index: index,
+          slice_attempts: submitted.id ? (halves ? 1 : sliceAttempts + 1) : sliceAttempts,
+          fail_count: failCount,
+          last_error: submitted.error ?? lastError,
+          next_retry_at: backoffUntil(failCount),
+        });
+        return processingResponse(id);
+      }
       const texts = [...(job.texts ?? []), transcript];
       const nextIndex = index + 1;
 
@@ -228,22 +300,24 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         return completedResponse(id, merged, duration);
       }
 
-      // 提交下一切片；提交失败也先落盘进度，下次轮询凭 slice_attempts 重提
-      const nextInteractionId = job.file_uri
+      // 提交下一切片。失败时落盘 awaiting_submit：进度与文本只记一次，
+      // 下次轮询只重提下一片，不再查旧 completed interaction 重复拼接。
+      const submitted = job.file_uri
         ? await submitInteraction(
-            sliceInteractionPayload(
-              job.file_uri,
-              job.mime_type || 'audio/mp4',
-              slices[nextIndex],
-            ),
+            sliceInteractionPayload(job.file_uri, job.mime_type || 'audio/mp4', slices[nextIndex]),
           )
-        : null;
+        : { id: null, error: 'missing file_uri' };
+      const failCount = submitted.id ? job.fail_count : (job.fail_count ?? 0) + 1;
       await saveJob({
         ...job,
-        interaction_id: nextInteractionId ?? job.interaction_id,
+        interaction_id: submitted.id ?? job.interaction_id,
+        awaiting_submit: submitted.id ? undefined : true,
         slice_index: nextIndex,
-        slice_attempts: nextInteractionId ? 1 : 0,
+        slice_attempts: submitted.id ? 1 : 0,
         texts,
+        fail_count: failCount,
+        last_error: submitted.error ?? job.last_error,
+        next_retry_at: submitted.id ? undefined : backoffUntil(failCount ?? 1),
       });
       return processingResponse(id);
     }
@@ -258,17 +332,20 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         // 旧版整段任务：失败后自动转入切片流程，不再整段降级重试
         if (job.file_uri && job.attempts < MAX_ATTEMPTS) {
           const slices = initialSlicePlan(job.duration_seconds);
-          const nextInteractionId = await submitInteraction(
+          const submitted = await submitInteraction(
             sliceInteractionPayload(job.file_uri, job.mime_type || 'audio/mp4', slices[0]),
           );
           await saveJob({
             ...job,
-            interaction_id: nextInteractionId ?? job.interaction_id,
+            interaction_id: submitted.id ?? job.interaction_id,
+            awaiting_submit: submitted.id ? undefined : true,
             attempts: job.attempts + 1,
             slices,
             slice_index: 0,
-            slice_attempts: nextInteractionId ? 1 : 0,
+            slice_attempts: submitted.id ? 1 : 0,
             texts: [],
+            last_error: submitted.error ?? job.last_error,
+            next_retry_at: submitted.id ? undefined : backoffUntil((job.fail_count ?? 0) + 1),
           });
           return processingResponse(id);
         }
@@ -298,41 +375,23 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         : slices;
 
       const target = nextSlices[index];
-      const nextInteractionId = await submitInteraction(
+      const submitted = await submitInteraction(
         sliceInteractionPayload(job.file_uri, job.mime_type || 'audio/mp4', target),
       );
-      // 提交失败也必须计数并保留原切片：旧逻辑把 slice_attempts 重置为 0，
-      // 上游持续拒绝提交时最小片无限重试、每次轮询写 2 次 KV（单任务曾失败 101 次）。
+      // 提交失败也必须计数并保留原切片，且置 awaiting_submit：下次只重提，
+      // 不再查旧 failed interaction 把同一失败重复计数烧 KV。
       await saveJob({
         ...job,
-        interaction_id: nextInteractionId ?? job.interaction_id,
-        slices: nextInteractionId ? nextSlices : slices,
+        interaction_id: submitted.id ?? job.interaction_id,
+        awaiting_submit: submitted.id ? undefined : true,
+        slices: submitted.id ? nextSlices : slices,
         slice_index: index,
-        slice_attempts: nextInteractionId
-          ? halves
-            ? 1
-            : sliceAttempts + 1
-          : sliceAttempts + 1,
+        slice_attempts: submitted.id ? (halves ? 1 : sliceAttempts + 1) : sliceAttempts + 1,
         fail_count: failCount,
-        last_error: lastError,
-        next_retry_at: Date.now() + Math.min(300_000, 15_000 * 2 ** Math.min(failCount, 5)),
+        last_error: submitted.error ?? lastError,
+        next_retry_at: backoffUntil(failCount),
       });
       return processingResponse(id);
-    }
-
-    // slice_attempts=0 表示上次提交下一切片失败，借本次轮询自动重提
-    if (sliced && (job.slice_attempts ?? 1) === 0 && job.file_uri) {
-      const slices = job.slices as AsrSlice[];
-      const index = job.slice_index ?? 0;
-      const current = slices[index];
-      if (current) {
-        const nextInteractionId = await submitInteraction(
-          sliceInteractionPayload(job.file_uri, job.mime_type || 'audio/mp4', current),
-        );
-        if (nextInteractionId) {
-          await saveJob({ ...job, interaction_id: nextInteractionId, slice_attempts: 1 });
-        }
-      }
     }
 
     return processingResponse(id);

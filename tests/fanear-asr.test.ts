@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { groupWordsToSegments, initialSlicePlan, mergeSliceTexts, mimeFromFilename, sliceInteractionPayload, splitSlice, transcriptionConfigForAttempt } from '../functions/api/fanear/asr/v1/audio/transcriptions.ts';
+import { asrHashKvKey, groupWordsToSegments, sha256Hex, initialSlicePlan, mergeSliceTexts, mimeFromFilename, sliceInteractionPayload, splitSlice, transcriptionConfigForAttempt } from '../functions/api/fanear/asr/v1/audio/transcriptions.ts';
 
 test('mimeFromFilename', () => {
   assert.equal(mimeFromFilename('a.m4a'), 'audio/mp4');
@@ -128,4 +128,17 @@ test('probeAudioDurationSeconds returns null on garbage (fallback 900)', () => {
   assert.equal(probeAudioDurationSeconds(new Uint8Array([1, 2, 3]), 'audio/mp4'), null);
   assert.equal(probeAudioDurationSeconds(new Uint8Array(64), 'audio/wav'), null);
   assert.equal(initialSlicePlan(undefined).length, 3);
+});
+
+test('asrHashKvKey namespaces dedupe key', () => {
+  assert.equal(asrHashKvKey('abc'), 'asr-hash:abc');
+});
+
+test('sha256Hex stable for same audio bytes', async () => {
+  const a = await sha256Hex(new TextEncoder().encode('same-audio').buffer as ArrayBuffer);
+  const b = await sha256Hex(new TextEncoder().encode('same-audio').buffer as ArrayBuffer);
+  const c = await sha256Hex(new TextEncoder().encode('other-audio').buffer as ArrayBuffer);
+  assert.equal(a, b);
+  assert.notEqual(a, c);
+  assert.match(a, /^[0-9a-f]{64}$/);
 });
