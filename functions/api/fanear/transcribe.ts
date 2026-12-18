@@ -54,6 +54,7 @@ export function parseTranscribeResponse(json: unknown): ParsedTranscribe {
   const obj = json as Record<string, unknown>;
   const rawOutputText = typeof obj.output_text === 'string' ? obj.output_text : '';
   const words: WordItem[] = [];
+  const contentTexts: string[] = [];
   const steps = Array.isArray(obj.steps) ? obj.steps : [];
   for (const step of steps) {
     if (!step || typeof step !== 'object') continue;
@@ -62,6 +63,10 @@ export function parseTranscribeResponse(json: unknown): ParsedTranscribe {
       : [];
     for (const item of contents) {
       if (!item || typeof item !== 'object') continue;
+      // verbatim 无词级时间戳时（异步切片 attempt2），正文在 content[].text，
+      // output_text 为空且无 word_info 注解；旧解析器只读这两处导致整片文本丢失。
+      const itemText = (item as Record<string, unknown>).text;
+      if (typeof itemText === 'string' && itemText) contentTexts.push(itemText);
       const annotations = Array.isArray((item as Record<string, unknown>).annotations)
         ? ((item as Record<string, unknown>).annotations as unknown[])
         : [];
@@ -79,7 +84,7 @@ export function parseTranscribeResponse(json: unknown): ParsedTranscribe {
       }
     }
   }
-  const transcript = rawOutputText || words.map((w) => w.text).join('');
+  const transcript = rawOutputText || contentTexts.join('') || words.map((w) => w.text).join('');
   return { transcript, words };
 }
 
