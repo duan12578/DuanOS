@@ -53,8 +53,22 @@ export function isTransientUpstreamStatus(status: number): boolean {
   return status === 429 || status === 503;
 }
 
+// P0.1（2026-12-20）：只认明确日限额信号。每分钟限流文本同样含
+// "Rate limit exceeded for model ... (limit: 30 requests per minute)"，
+// 旧正则的 quota / rate limit exceeded for model 通配把它误判为日限额，
+// 熔断误开到次日重置。per minute 类一律不是 daily。
 export function isDailyQuotaError(status: number, detail: string): boolean {
-  return status === 429 && /per day|daily|quota|rate limit exceeded for model/i.test(detail);
+  if (status !== 429) return false;
+  if (/per minute|per_minute|requests\/min|tokens\/min/i.test(detail)) return false;
+  return /\bper day\b|\bdaily\b|requests\/day|day limit/i.test(detail);
+}
+
+// 解析上游 "retry in ~2h56m" / "retry in 30s" / "retry in 1m30s"，返回 ms。
+export function parseRetryInMs(detail: string): number | null {
+  const m = /retry in ~?\s*(?:(\d+(?:\.\d+)?)h)?\s*(?:(\d+(?:\.\d+)?)m(?:in)?)?\s*(?:(\d+(?:\.\d+)?)s)?/i.exec(detail);
+  if (!m || (!m[1] && !m[2] && !m[3])) return null;
+  const ms = (Number(m[1] ?? 0) * 3600 + Number(m[2] ?? 0) * 60 + Number(m[3] ?? 0)) * 1000;
+  return ms > 0 ? ms : null;
 }
 
 // 下一次太平洋午夜（额度重置）的 epoch ms，含夏令时（北京 15:00/16:00）。
@@ -95,7 +109,8 @@ export async function readBreaker(kv: { get(k: string): Promise<string | null> }
   } catch { return null; }
 }
 
-// 记录一次 429/503：daily 类立即熔断到重置；普通类连续 3 次熔断 30 分钟。
+// 记录一次 429/503：daily 类立即熔断到重置；普通类（每分钟限流等）
+// 连续 3 次短熔断 5 分钟（P0.1：30 分钟会把正常限流拖死）。
 // 返回熔断截止（0=未熔断）。状态变化才写 KV。
 export async function recordTransientHit(
   kv: { get(k: string): Promise<string | null>; put(k: string, v: string, o?: { expirationTtl?: number }): Promise<void> },
@@ -111,7 +126,7 @@ export async function recordTransientHit(
   const count = opts.daily ? ASR_BREAKER_THRESHOLD : (recent ? (prev?.count ?? 0) + 1 : 1);
   const until = opts.daily
     ? nextQuotaResetAt(nowMs)
-    : count >= ASR_BREAKER_THRESHOLD ? nowMs + 30 * 60_000 : 0;
+    : count >= ASR_BREAKER_THRESHOLD ? nowMs + 5 * 60_000 : 0;
   const next: AsrBreakerState = { count, until, updated_at: nowMs };
   if (!prev || prev.count !== next.count || prev.until !== next.until) {
     try { await kv.put(ASR_BREAKER_KV_KEY, JSON.stringify(next), { expirationTtl: ASR_KV_TTL_SECONDS }); } catch { /* KV满时不阻断 */ }
@@ -133,10 +148,15 @@ export async function clearBreakerCount(
   } catch { /* ignore */ }
 }
 
-// transient 失败的等待截止：daily 等重置，普通类至少 30 分钟指数退避
-export function transientWaitUntil(daily: boolean, hits: number, nowMs = Date.now()): number {
+// transient 失败的等待截止：daily 等重置；普通类（每分钟限流）短退避
+// 60 秒起、指数翻倍、上限 5 分钟；上游给了 retry in 则按其等待（+5 秒
+// 缓冲，上限 4 小时防误解析拖死）。P0.1 前普通类 30 分钟起步过长。
+export function transientWaitUntil(daily: boolean, hits: number, nowMs = Date.now(), detail = ''): number {
   if (daily) return nextQuotaResetAt(nowMs);
-  return nowMs + Math.min(3600_000, 30 * 60_000 * 2 ** Math.min(Math.max(hits - 1, 0), 1));
+  const backoff = Math.min(5 * 60_000, 60_000 * 2 ** Math.min(Math.max(hits - 1, 0), 3));
+  const retryIn = parseRetryInMs(detail);
+  const wait = retryIn ? Math.max(backoff, Math.min(retryIn + 5_000, 4 * 3600_000)) : backoff;
+  return nowMs + wait;
 }
 
 export function asrHashKvKey(hash: string): string {
@@ -827,7 +847,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       if (wantsAsync && env.DUANOS_KV && isTransientUpstreamStatus(statusCode)) {
         const daily = isDailyQuotaError(statusCode, errText);
         await recordTransientHit(env.DUANOS_KV, { daily });
-        return createAwaitingJob(transientWaitUntil(daily, 1), `submit HTTP ${statusCode}: ${truncateDetail(errText, apiKey)}`);
+        return createAwaitingJob(transientWaitUntil(daily, 1, Date.now(), errText), `submit HTTP ${statusCode}: ${truncateDetail(errText, apiKey)}`);
       }
       return openAiErrorResponse(
         `Upstream transcription failed (${statusCode}): ${truncateDetail(errText, apiKey)}`,

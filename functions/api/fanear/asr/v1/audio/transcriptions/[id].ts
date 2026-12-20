@@ -206,7 +206,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     const daily = isDailyQuotaError(submitted.status, submitted.detail ?? '');
     await recordTransientHit(env.DUANOS_KV, { daily });
     const hits = (job.quota_hits ?? 0) + 1;
-    return { quota_hits: hits, next_retry_at: transientWaitUntil(daily, hits), last_error: submitted.error };
+    return { quota_hits: hits, next_retry_at: transientWaitUntil(daily, hits, Date.now(), submitted.detail ?? ''), last_error: submitted.error };
   };
 
   try {

@@ -145,7 +145,7 @@ test('sha256Hex stable for same audio bytes', async () => {
 
 // --- P0 止血：429/503 不计失败 + 全局熔断 ---
 import {
-  isDailyQuotaError, isTransientUpstreamStatus, nextQuotaResetAt,
+  isDailyQuotaError, isTransientUpstreamStatus, nextQuotaResetAt, parseRetryInMs,
   readBreaker, recordTransientHit, transientWaitUntil, ASR_BREAKER_KV_KEY,
 } from '../functions/api/fanear/asr/v1/audio/transcriptions.ts';
 import { onRequest as pollJob } from '../functions/api/fanear/asr/v1/audio/transcriptions/[id].ts';
@@ -172,9 +172,22 @@ test('quota error classification', () => {
   assert.equal(isDailyQuotaError(429, 'Rate limit exceeded for model gemini-transcribe-1 (limit: 300 requests per day on Free Tier)'), true);
   assert.equal(isDailyQuotaError(429, 'too many requests per minute'), false);
   assert.equal(isDailyQuotaError(503, 'daily quota'), false);
+  // P0.1：每分钟限流（RPM/TPM）文本含 rate limit exceeded for model / quota，
+  // 不得误判为日限额（2026-12-20 熔断误开到次日的根因）
+  assert.equal(isDailyQuotaError(429, 'Rate limit exceeded for model gemini-transcribe-1 (limit: 30 requests per minute on Free Tier), retry in 12s'), false);
+  assert.equal(isDailyQuotaError(429, 'Rate limit exceeded for model gemini-transcribe-1 (limit: 100000 tokens per minute on Free Tier)'), false);
+  assert.equal(isDailyQuotaError(429, 'Quota exceeded for quota metric'), false);
+  assert.equal(isDailyQuotaError(429, 'daily limit reached'), true);
   const now = Date.parse('2026-12-20T05:00:00Z');
   assert.equal(transientWaitUntil(true, 1, now), nextQuotaResetAt(now));
-  assert.ok(transientWaitUntil(false, 1, now) >= now + 30 * 60_000);
+  // 普通类短退避：60 秒起、翻倍、上限 5 分钟，不再 30 分钟起步
+  assert.equal(transientWaitUntil(false, 1, now), now + 60_000);
+  assert.equal(transientWaitUntil(false, 2, now), now + 120_000);
+  assert.equal(transientWaitUntil(false, 9, now), now + 5 * 60_000);
+  // 上游 retry in 优先（+5 秒缓冲）
+  assert.equal(transientWaitUntil(false, 1, now, 'retry in 90s'), now + 95_000);
+  assert.equal(parseRetryInMs('retry in ~2h56m'), (2 * 3600 + 56 * 60) * 1000);
+  assert.equal(parseRetryInMs('no hint'), null);
 });
 
 test('breaker: daily hit opens until reset, ordinary needs 3 consecutive', async () => {
@@ -184,7 +197,7 @@ test('breaker: daily hit opens until reset, ordinary needs 3 consecutive', async
   assert.equal(await recordTransientHit(kv as any, { daily: false, nowMs: now + 1000 }), 0);
   assert.equal(await readBreaker(kv as any, now + 2000), null);
   const until = await recordTransientHit(kv as any, { daily: false, nowMs: now + 2000 });
-  assert.equal(until, now + 2000 + 30 * 60_000);
+  assert.equal(until, now + 2000 + 5 * 60_000); // P0.1 普通类短熔断 5 分钟
   assert.ok(await readBreaker(kv as any, now + 3000));
   assert.equal(await readBreaker(kv as any, until + 1), null);
 
@@ -251,6 +264,34 @@ test('poll: 429 daily does not increment fail_count; breaker poll is read-only; 
     assert.equal(recovered.interaction_id, 'interaction-123');
     assert.equal(recovered.awaiting_submit, undefined);
     assert.equal(recovered.fail_count, 5);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('poll: per-minute 429 is not daily - short wait, no fail_count, no day-long breaker', async () => {
+  const kv = new MockKv();
+  const job = {
+    interaction_id: 'pending-quota', file_uri: 'https://example/file', mime_type: 'audio/mp4',
+    attempts: 1, slices: [{ start: 0, end: 300 }], slice_index: 0, slice_attempts: 0,
+    texts: [], awaiting_submit: true, fail_count: 7, created_at: new Date().toISOString(),
+  };
+  kv.store.set('asr:job2', JSON.stringify(job));
+  const realFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => new Response(
+      'Rate limit exceeded for model gemini-transcribe-1 (limit: 30 requests per minute on Free Tier), retry in 20s',
+      { status: 429 },
+    )) as any;
+    const before = Date.now();
+    const res = await pollJob(pollCtx(kv, 'job2'));
+    assert.equal((await res.json() as any).status, 'processing');
+    const saved = JSON.parse(kv.store.get('asr:job2')!);
+    assert.equal(saved.fail_count, 7);
+    assert.ok(saved.next_retry_at >= before + 60_000);
+    assert.ok(saved.next_retry_at < before + 10 * 60_000); // 分钟级，不是等到次日重置
+    const breakerRaw = kv.store.get(ASR_BREAKER_KV_KEY);
+    if (breakerRaw) assert.ok(JSON.parse(breakerRaw).until < before + 10 * 60_000);
   } finally {
     globalThis.fetch = realFetch;
   }
