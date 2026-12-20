@@ -142,3 +142,116 @@ test('sha256Hex stable for same audio bytes', async () => {
   assert.notEqual(a, c);
   assert.match(a, /^[0-9a-f]{64}$/);
 });
+
+// --- P0 止血：429/503 不计失败 + 全局熔断 ---
+import {
+  isDailyQuotaError, isTransientUpstreamStatus, nextQuotaResetAt,
+  readBreaker, recordTransientHit, transientWaitUntil, ASR_BREAKER_KV_KEY,
+} from '../functions/api/fanear/asr/v1/audio/transcriptions.ts';
+import { onRequest as pollJob } from '../functions/api/fanear/asr/v1/audio/transcriptions/[id].ts';
+
+class MockKv {
+  store = new Map<string, string>();
+  puts = 0;
+  async get(k: string) { return this.store.get(k) ?? null; }
+  async put(k: string, v: string) { this.puts++; this.store.set(k, v); }
+  async delete(k: string) { this.store.delete(k); }
+}
+
+test('nextQuotaResetAt is Pacific midnight (winter 16:00 Beijing, summer 15:00)', () => {
+  assert.equal(new Date(nextQuotaResetAt(Date.parse('2026-12-20T05:00:00Z'))).toISOString(), '2026-12-20T08:00:00.000Z');
+  assert.equal(new Date(nextQuotaResetAt(Date.parse('2026-07-01T05:00:00Z'))).toISOString(), '2026-07-01T07:00:00.000Z');
+  // 刚过重置点则等次日
+  assert.equal(new Date(nextQuotaResetAt(Date.parse('2026-12-20T08:00:01Z'))).toISOString(), '2026-12-21T08:00:00.000Z');
+});
+
+test('quota error classification', () => {
+  assert.equal(isTransientUpstreamStatus(429), true);
+  assert.equal(isTransientUpstreamStatus(503), true);
+  assert.equal(isTransientUpstreamStatus(400), false);
+  assert.equal(isDailyQuotaError(429, 'Rate limit exceeded for model gemini-transcribe-1 (limit: 300 requests per day on Free Tier)'), true);
+  assert.equal(isDailyQuotaError(429, 'too many requests per minute'), false);
+  assert.equal(isDailyQuotaError(503, 'daily quota'), false);
+  const now = Date.parse('2026-12-20T05:00:00Z');
+  assert.equal(transientWaitUntil(true, 1, now), nextQuotaResetAt(now));
+  assert.ok(transientWaitUntil(false, 1, now) >= now + 30 * 60_000);
+});
+
+test('breaker: daily hit opens until reset, ordinary needs 3 consecutive', async () => {
+  const kv = new MockKv();
+  const now = Date.parse('2026-12-20T05:00:00Z');
+  assert.equal(await recordTransientHit(kv as any, { daily: false, nowMs: now }), 0);
+  assert.equal(await recordTransientHit(kv as any, { daily: false, nowMs: now + 1000 }), 0);
+  assert.equal(await readBreaker(kv as any, now + 2000), null);
+  const until = await recordTransientHit(kv as any, { daily: false, nowMs: now + 2000 });
+  assert.equal(until, now + 2000 + 30 * 60_000);
+  assert.ok(await readBreaker(kv as any, now + 3000));
+  assert.equal(await readBreaker(kv as any, until + 1), null);
+
+  const kv2 = new MockKv();
+  const until2 = await recordTransientHit(kv2 as any, { daily: true, nowMs: now });
+  assert.equal(until2, nextQuotaResetAt(now));
+  assert.ok(await readBreaker(kv2 as any, until2 - 1));
+  assert.equal(await readBreaker(kv2 as any, until2 + 1), null);
+});
+
+const SECRET = 'x'.repeat(40);
+function pollCtx(kv: MockKv, id: string): any {
+  return {
+    request: new Request(`https://example.com/api/fanear/asr/v1/audio/transcriptions/${id}`, {
+      headers: { Authorization: `Bearer ${SECRET}` },
+    }),
+    env: { DUANOS_KV: kv, FANEAR_WEBHOOK_SECRET: SECRET, GEMINI_API_KEY: 'test-key' },
+    params: { id },
+  };
+}
+
+test('poll: 429 daily does not increment fail_count; breaker poll is read-only; recovers after reset', async () => {
+  const kv = new MockKv();
+  const job = {
+    interaction_id: 'pending-quota', file_uri: 'https://example/file', mime_type: 'audio/mp4',
+    attempts: 1, slices: [{ start: 0, end: 300 }], slice_index: 0, slice_attempts: 0,
+    texts: [], awaiting_submit: true, fail_count: 5, created_at: new Date().toISOString(),
+  };
+  kv.store.set('asr:job1', JSON.stringify(job));
+  const realFetch = globalThis.fetch;
+  let fetchCalls = 0;
+  try {
+    globalThis.fetch = (async () => {
+      fetchCalls++;
+      return new Response('Rate limit exceeded for model gemini-transcribe-1 (limit: 300 requests per day on Free Tier), retry in 2h', { status: 429 });
+    }) as any;
+    const res = await pollJob(pollCtx(kv, 'job1'));
+    assert.equal((await res.json() as any).status, 'processing');
+    const saved = JSON.parse(kv.store.get('asr:job1')!);
+    assert.equal(saved.fail_count, 5); // 429 不计失败
+    assert.equal(saved.quota_hits, 1);
+    assert.ok(saved.next_retry_at > Date.now());
+    assert.ok(kv.store.get(ASR_BREAKER_KV_KEY));
+
+    // 熔断+等待期轮询：不查上游、不写 KV
+    const putsBefore = kv.puts;
+    const callsBefore = fetchCalls;
+    const res2 = await pollJob(pollCtx(kv, 'job1'));
+    assert.equal((await res2.json() as any).status, 'processing');
+    assert.equal(fetchCalls, callsBefore);
+    assert.equal(kv.puts, putsBefore);
+
+    // 模拟额度重置后：清等待与熔断，提交成功恢复推进
+    const after = { ...saved, next_retry_at: Date.now() - 1000 };
+    kv.store.set('asr:job1', JSON.stringify(after));
+    kv.store.delete(ASR_BREAKER_KV_KEY);
+    globalThis.fetch = (async () => {
+      fetchCalls++;
+      return new Response(JSON.stringify({ id: 'interaction-123' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }) as any;
+    const res3 = await pollJob(pollCtx(kv, 'job1'));
+    assert.equal((await res3.json() as any).status, 'processing');
+    const recovered = JSON.parse(kv.store.get('asr:job1')!);
+    assert.equal(recovered.interaction_id, 'interaction-123');
+    assert.equal(recovered.awaiting_submit, undefined);
+    assert.equal(recovered.fail_count, 5);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

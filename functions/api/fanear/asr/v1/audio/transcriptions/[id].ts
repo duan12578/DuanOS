@@ -3,6 +3,12 @@ import { parseTranscribeResponse } from '../../../../transcribe.ts';
 import {
   asrKvKey,
   authenticate,
+  clearBreakerCount,
+  isDailyQuotaError,
+  isTransientUpstreamStatus,
+  readBreaker,
+  recordTransientHit,
+  transientWaitUntil,
   groupWordsToSegments,
   initialSlicePlan,
   interactionStatus,
@@ -31,6 +37,7 @@ interface AsrJobRecord {
   completed_text?: string;
   texts?: string[];
   awaiting_submit?: boolean;
+  quota_hits?: number;
   audio_hash?: string;
   created_at?: string;
 }
@@ -129,6 +136,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       completed_text: typeof parsed.completed_text === 'string' ? parsed.completed_text : undefined,
       texts: Array.isArray(parsed.texts) ? (parsed.texts as string[]) : undefined,
       awaiting_submit: parsed.awaiting_submit === true ? true : undefined,
+      quota_hits: typeof parsed.quota_hits === 'number' ? parsed.quota_hits : undefined,
       audio_hash: typeof parsed.audio_hash === 'string' ? parsed.audio_hash : undefined,
       created_at: typeof parsed.created_at === 'string' ? parsed.created_at : undefined,
     };
@@ -150,6 +158,10 @@ export async function onRequest(context: PagesContext): Promise<Response> {
   if (job.next_retry_at && Date.now() < job.next_retry_at) {
     return processingResponse(id);
   }
+  // 全局熔断期轮询纯只读：不查上游、不提交、不写 KV，重置后自动恢复推进
+  if (await readBreaker(env.DUANOS_KV)) {
+    return processingResponse(id);
+  }
 
   const saveJob = async (next: AsrJobRecord): Promise<void> => {
     await env.DUANOS_KV.put(kvKey, JSON.stringify(next), {
@@ -161,7 +173,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
   // 无法区分，排障时看不到上游到底拒绝了什么。
   const submitInteraction = async (
     payload: Record<string, unknown>,
-  ): Promise<{ id: string | null; error?: string }> => {
+  ): Promise<{ id: string | null; error?: string; status?: number; detail?: string }> => {
     try {
       const res = await fetch(
         'https://generativelanguage.googleapis.com/v1beta/interactions',
@@ -173,9 +185,10 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       );
       if (!res.ok) {
         const detail = truncateDetail(await res.text().catch(() => ''), apiKey);
-        return { id: null, error: `submit HTTP ${res.status}: ${detail}` };
+        return { id: null, error: `submit HTTP ${res.status}: ${detail}`, status: res.status, detail };
       }
       const id = parseInteractionId(await res.json());
+      if (id) await clearBreakerCount(env.DUANOS_KV);
       return id ? { id } : { id: null, error: 'submit response missing id' };
     } catch (err) {
       return { id: null, error: `submit error: ${err instanceof Error ? err.message : String(err)}` };
@@ -183,6 +196,18 @@ export async function onRequest(context: PagesContext): Promise<Response> {
   };
   const backoffUntil = (failCount: number): number =>
     Date.now() + Math.min(600_000, 30_000 * 2 ** Math.min(failCount, 5));
+
+  // transient（429/503）提交失败：不计 fail_count、不终局，记录熔断并等额度。
+  // 返回应写入的字段；非 transient 返回 null，调用方走原失败计数路径。
+  const transientFields = async (
+    submitted: { status?: number; detail?: string; error?: string },
+  ): Promise<{ quota_hits: number; next_retry_at: number; last_error?: string } | null> => {
+    if (!submitted.status || !isTransientUpstreamStatus(submitted.status)) return null;
+    const daily = isDailyQuotaError(submitted.status, submitted.detail ?? '');
+    await recordTransientHit(env.DUANOS_KV, { daily });
+    const hits = (job.quota_hits ?? 0) + 1;
+    return { quota_hits: hits, next_retry_at: transientWaitUntil(daily, hits), last_error: submitted.error };
+  };
 
   try {
     // awaiting_submit：上一片已完成并落盘、但下一片提交失败。此时绝不能再查
@@ -198,9 +223,14 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       if (submitted.id) {
         await saveJob({ ...job, interaction_id: submitted.id, awaiting_submit: undefined, slice_attempts: 1, next_retry_at: undefined });
       } else {
-        const failCount = (job.fail_count ?? 0) + 1;
-        if (failCount > MAX_JOB_FAILURES) return failedResponse(id, submitted.error ?? 'submit failed');
-        await saveJob({ ...job, fail_count: failCount, last_error: submitted.error, next_retry_at: backoffUntil(failCount) });
+        const tf = await transientFields(submitted);
+        if (tf) {
+          await saveJob({ ...job, ...tf });
+        } else {
+          const failCount = (job.fail_count ?? 0) + 1;
+          if (failCount > MAX_JOB_FAILURES) return failedResponse(id, submitted.error ?? 'submit failed');
+          await saveJob({ ...job, fail_count: failCount, last_error: submitted.error, next_retry_at: backoffUntil(failCount) });
+        }
       }
       return processingResponse(id);
     }
@@ -210,8 +240,14 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       { method: 'GET', headers: { 'x-goog-api-key': apiKey } },
     );
     if (!res.ok) {
+      const detail = truncateDetail(await res.text().catch(() => ''), apiKey);
+      const lastError = `poll HTTP ${res.status}: ${detail}`;
+      const tf = await transientFields({ status: res.status, detail, error: lastError });
+      if (tf) {
+        await saveJob({ ...job, ...tf });
+        return processingResponse(id);
+      }
       const failCount = (job.fail_count ?? 0) + 1;
-      const lastError = `poll HTTP ${res.status}`;
       if (failCount > MAX_JOB_FAILURES) return failedResponse(id, lastError);
       await saveJob({ ...job, fail_count: failCount, last_error: lastError, next_retry_at: backoffUntil(failCount) });
       return processingResponse(id);
@@ -277,6 +313,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         const submitted = await submitInteraction(
           sliceInteractionPayload(job.file_uri, job.mime_type || 'audio/mp4', nextSlices[index]),
         );
+        const tf = submitted.id ? null : await transientFields(submitted);
         await saveJob({
           ...job,
           interaction_id: submitted.id ?? job.interaction_id,
@@ -285,8 +322,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
           slice_index: index,
           slice_attempts: submitted.id ? (halves ? 1 : sliceAttempts + 1) : sliceAttempts,
           fail_count: failCount,
+          quota_hits: tf?.quota_hits ?? job.quota_hits,
           last_error: submitted.error ?? lastError,
-          next_retry_at: backoffUntil(failCount),
+          next_retry_at: tf?.next_retry_at ?? backoffUntil(failCount),
         });
         return processingResponse(id);
       }
@@ -307,7 +345,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
             sliceInteractionPayload(job.file_uri, job.mime_type || 'audio/mp4', slices[nextIndex]),
           )
         : { id: null, error: 'missing file_uri' };
-      const failCount = submitted.id ? job.fail_count : (job.fail_count ?? 0) + 1;
+      const tf = submitted.id ? null : await transientFields(submitted);
+      const failCount = submitted.id || tf ? job.fail_count : (job.fail_count ?? 0) + 1;
       await saveJob({
         ...job,
         interaction_id: submitted.id ?? job.interaction_id,
@@ -316,8 +355,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         slice_attempts: submitted.id ? 1 : 0,
         texts,
         fail_count: failCount,
+        quota_hits: tf?.quota_hits ?? job.quota_hits,
         last_error: submitted.error ?? job.last_error,
-        next_retry_at: submitted.id ? undefined : backoffUntil(failCount ?? 1),
+        next_retry_at: submitted.id ? undefined : tf?.next_retry_at ?? backoffUntil(failCount ?? 1),
       });
       return processingResponse(id);
     }
@@ -335,6 +375,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
           const submitted = await submitInteraction(
             sliceInteractionPayload(job.file_uri, job.mime_type || 'audio/mp4', slices[0]),
           );
+          const tf = submitted.id ? null : await transientFields(submitted);
           await saveJob({
             ...job,
             interaction_id: submitted.id ?? job.interaction_id,
@@ -344,8 +385,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
             slice_index: 0,
             slice_attempts: submitted.id ? 1 : 0,
             texts: [],
+            quota_hits: tf?.quota_hits ?? job.quota_hits,
             last_error: submitted.error ?? job.last_error,
-            next_retry_at: submitted.id ? undefined : backoffUntil((job.fail_count ?? 0) + 1),
+            next_retry_at: submitted.id ? undefined : tf?.next_retry_at ?? backoffUntil((job.fail_count ?? 0) + 1),
           });
           return processingResponse(id);
         }
@@ -380,6 +422,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       );
       // 提交失败也必须计数并保留原切片，且置 awaiting_submit：下次只重提，
       // 不再查旧 failed interaction 把同一失败重复计数烧 KV。
+      const tf = submitted.id ? null : await transientFields(submitted);
       await saveJob({
         ...job,
         interaction_id: submitted.id ?? job.interaction_id,
@@ -388,8 +431,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         slice_index: index,
         slice_attempts: submitted.id ? (halves ? 1 : sliceAttempts + 1) : sliceAttempts + 1,
         fail_count: failCount,
+        quota_hits: tf?.quota_hits ?? job.quota_hits,
         last_error: submitted.error ?? lastError,
-        next_retry_at: backoffUntil(failCount),
+        next_retry_at: tf?.next_retry_at ?? backoffUntil(failCount),
       });
       return processingResponse(id);
     }
