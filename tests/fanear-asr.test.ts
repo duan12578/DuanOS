@@ -149,6 +149,7 @@ import {
   readBreaker, recordTransientHit, transientWaitUntil, ASR_BREAKER_KV_KEY,
 } from '../functions/api/fanear/asr/v1/audio/transcriptions.ts';
 import { onRequest as pollJob } from '../functions/api/fanear/asr/v1/audio/transcriptions/[id].ts';
+import { _resetBudgetMemForTest } from '../functions/api/fanear/asr/v1/audio/budget.ts';
 
 class MockKv {
   store = new Map<string, string>();
@@ -220,6 +221,7 @@ function pollCtx(kv: MockKv, id: string): any {
 }
 
 test('poll: 429 daily does not increment fail_count; breaker poll is read-only; recovers after reset', async () => {
+  _resetBudgetMemForTest();
   const kv = new MockKv();
   const job = {
     interaction_id: 'pending-quota', file_uri: 'https://example/file', mime_type: 'audio/mp4',
@@ -250,7 +252,8 @@ test('poll: 429 daily does not increment fail_count; breaker poll is read-only; 
     assert.equal(fetchCalls, callsBefore);
     assert.equal(kv.puts, putsBefore);
 
-    // 模拟额度重置后：清等待与熔断，提交成功恢复推进
+    // 模拟额度重置后：清等待与熔断，提交成功恢复推进（预算进程内状态一并重置，模拟时间已过）
+    _resetBudgetMemForTest();
     const after = { ...saved, next_retry_at: Date.now() - 1000 };
     kv.store.set('asr:job1', JSON.stringify(after));
     kv.store.delete(ASR_BREAKER_KV_KEY);
@@ -270,6 +273,7 @@ test('poll: 429 daily does not increment fail_count; breaker poll is read-only; 
 });
 
 test('poll: per-minute 429 is not daily - short wait, no fail_count, no day-long breaker', async () => {
+  _resetBudgetMemForTest();
   const kv = new MockKv();
   const job = {
     interaction_id: 'pending-quota', file_uri: 'https://example/file', mime_type: 'audio/mp4',
