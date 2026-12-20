@@ -42,6 +42,103 @@ export function asrKvKey(id: string): string {
   return `asr:${id}`;
 }
 
+
+// --- P0 止血（2026-12-20 第13次会议）：429/503 不计失败、全局熔断 ---
+// 免费档 300 次/天按太平洋午夜重置。旧逻辑把 429 计入 fail_count（上限12），
+// App 轮询在额度耗尽期把任务轮询成终局；且积压/新段无隔离一次烧光额度。
+export const ASR_BREAKER_KV_KEY = 'asr-breaker';
+export const ASR_BREAKER_THRESHOLD = 3;
+
+export function isTransientUpstreamStatus(status: number): boolean {
+  return status === 429 || status === 503;
+}
+
+export function isDailyQuotaError(status: number, detail: string): boolean {
+  return status === 429 && /per day|daily|quota|rate limit exceeded for model/i.test(detail);
+}
+
+// 下一次太平洋午夜（额度重置）的 epoch ms，含夏令时（北京 15:00/16:00）。
+export function nextQuotaResetAt(nowMs: number): number {
+  const fmt = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+  });
+  const parts = (t: number) => {
+    const o: Record<string, number> = {};
+    for (const part of fmt.formatToParts(new Date(t))) {
+      if (part.type !== 'literal') o[part.type] = Number(part.value);
+    }
+    o.hour = o.hour % 24;
+    return o;
+  };
+  const offsetMs = (t: number): number => {
+    const o = parts(t);
+    return Date.UTC(o.year, o.month - 1, o.day, o.hour, o.minute, o.second) - Math.floor(t / 1000) * 1000;
+  };
+  const o = parts(nowMs);
+  // 太平洋明日 00:00 的伪 UTC，再减去该时刻的时区偏移（迭代两次收敛 DST）
+  const pseudo = Date.UTC(o.year, o.month - 1, o.day + 1, 0, 0, 0);
+  let utc = pseudo - offsetMs(nowMs);
+  utc = pseudo - offsetMs(utc);
+  return utc;
+}
+
+export interface AsrBreakerState { count: number; until: number; updated_at: number }
+
+export async function readBreaker(kv: { get(k: string): Promise<string | null> }, nowMs = Date.now()): Promise<AsrBreakerState | null> {
+  try {
+    const raw = await kv.get(ASR_BREAKER_KV_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as AsrBreakerState;
+    if (typeof parsed.until !== 'number') return null;
+    return parsed.until > nowMs ? parsed : null;
+  } catch { return null; }
+}
+
+// 记录一次 429/503：daily 类立即熔断到重置；普通类连续 3 次熔断 30 分钟。
+// 返回熔断截止（0=未熔断）。状态变化才写 KV。
+export async function recordTransientHit(
+  kv: { get(k: string): Promise<string | null>; put(k: string, v: string, o?: { expirationTtl?: number }): Promise<void> },
+  opts: { daily: boolean; nowMs?: number },
+): Promise<number> {
+  const nowMs = opts.nowMs ?? Date.now();
+  let prev: AsrBreakerState | null = null;
+  try {
+    const raw = await kv.get(ASR_BREAKER_KV_KEY);
+    if (raw) prev = JSON.parse(raw) as AsrBreakerState;
+  } catch { /* ignore */ }
+  const recent = prev && nowMs - (prev.updated_at ?? 0) < 3600_000;
+  const count = opts.daily ? ASR_BREAKER_THRESHOLD : (recent ? (prev?.count ?? 0) + 1 : 1);
+  const until = opts.daily
+    ? nextQuotaResetAt(nowMs)
+    : count >= ASR_BREAKER_THRESHOLD ? nowMs + 30 * 60_000 : 0;
+  const next: AsrBreakerState = { count, until, updated_at: nowMs };
+  if (!prev || prev.count !== next.count || prev.until !== next.until) {
+    try { await kv.put(ASR_BREAKER_KV_KEY, JSON.stringify(next), { expirationTtl: ASR_KV_TTL_SECONDS }); } catch { /* KV满时不阻断 */ }
+  }
+  return until;
+}
+
+// 上游提交成功后清零连续计数（仅当有计数时写，避免每次成功都写 KV）
+export async function clearBreakerCount(
+  kv: { get(k: string): Promise<string | null>; put(k: string, v: string, o?: { expirationTtl?: number }): Promise<void> },
+): Promise<void> {
+  try {
+    const raw = await kv.get(ASR_BREAKER_KV_KEY);
+    if (!raw) return;
+    const prev = JSON.parse(raw) as AsrBreakerState;
+    if (!prev.count && !prev.until) return;
+    if (prev.until > Date.now()) return; // 熔断期内不提前解除
+    await kv.put(ASR_BREAKER_KV_KEY, JSON.stringify({ count: 0, until: 0, updated_at: Date.now() }), { expirationTtl: ASR_KV_TTL_SECONDS });
+  } catch { /* ignore */ }
+}
+
+// transient 失败的等待截止：daily 等重置，普通类至少 30 分钟指数退避
+export function transientWaitUntil(daily: boolean, hits: number, nowMs = Date.now()): number {
+  if (daily) return nextQuotaResetAt(nowMs);
+  return nowMs + Math.min(3600_000, 30 * 60_000 * 2 ** Math.min(Math.max(hits - 1, 0), 1));
+}
+
 export function asrHashKvKey(hash: string): string {
   return `asr-hash:${hash}`;
 }
@@ -683,6 +780,31 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
     const interactionBody = JSON.stringify(interactionPayload);
 
+    // 熔断期新 POST（异步）：只建 awaiting_submit 任务回 processing，不提交上游，
+    // 额度重置后由轮询推进第一片。文件已上传，file_uri 保留。
+    const createAwaitingJob = async (waitUntil: number, lastError: string): Promise<Response> => {
+      const jobId = crypto.randomUUID();
+      try {
+        await env.DUANOS_KV.put(asrKvKey(jobId), JSON.stringify({
+          interaction_id: 'pending-quota', file_uri: fileInfo.uri, mime_type: effectiveMime,
+          attempts: 1, slices: slicePlan, duration_seconds: probedDuration ?? undefined,
+          slice_index: 0, slice_attempts: 0, texts: [], audio_hash: audioHash,
+          awaiting_submit: true, last_error: lastError, next_retry_at: waitUntil,
+          created_at: new Date().toISOString(),
+        }), { expirationTtl: ASR_KV_TTL_SECONDS });
+      } catch {
+        return openAiErrorResponse('KV write failed, retry later', 503, 'server_error');
+      }
+      if (audioHash) {
+        try { await env.DUANOS_KV.put(asrHashKvKey(audioHash), jobId, { expirationTtl: ASR_KV_TTL_SECONDS }); } catch { /* ignore */ }
+      }
+      return new Response(JSON.stringify({ id: jobId, status: 'processing' }), { status: 202, headers: { 'Content-Type': 'application/json' } });
+    };
+    if (wantsAsync && env.DUANOS_KV) {
+      const breaker = await readBreaker(env.DUANOS_KV);
+      if (breaker) return createAwaitingJob(breaker.until, 'quota breaker open');
+    }
+
     // 不在请求内对 429/503 立即重试：配额耗尽时 1/2/4 秒重试只会加剧风暴，
     // 直接把上游状态回给 App，由其退避后重交（哈希去重保证不重复建任务）。
     const interactRes: Response = await fetch(
@@ -700,12 +822,20 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     if (!interactRes.ok) {
       const statusCode = interactRes.status;
       const errText = await interactRes.text();
+      // 429/503（异步）：不回错误让 App 重交整段，建 awaiting 任务等额度，
+      // 并记录熔断；哈希去重保证 App 重交也只回同一 job。
+      if (wantsAsync && env.DUANOS_KV && isTransientUpstreamStatus(statusCode)) {
+        const daily = isDailyQuotaError(statusCode, errText);
+        await recordTransientHit(env.DUANOS_KV, { daily });
+        return createAwaitingJob(transientWaitUntil(daily, 1), `submit HTTP ${statusCode}: ${truncateDetail(errText, apiKey)}`);
+      }
       return openAiErrorResponse(
         `Upstream transcription failed (${statusCode}): ${truncateDetail(errText, apiKey)}`,
         502,
         'server_error',
       );
     }
+    if (wantsAsync && env.DUANOS_KV) await clearBreakerCount(env.DUANOS_KV);
 
     const interactJson = await interactRes.json();
 
