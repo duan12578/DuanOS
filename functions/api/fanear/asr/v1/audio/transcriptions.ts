@@ -1,5 +1,6 @@
 import type { Env, PagesContext } from '../../../../../_lib/types.ts';
 import { isSupportedMime, parseTranscribeResponse, type WordItem } from '../../../transcribe.ts';
+import { budgetKvPut, checkBudget, recordSubmission } from './budget.ts';
 
 export interface AsrSegment {
   id: number;
@@ -129,7 +130,7 @@ export async function recordTransientHit(
     : count >= ASR_BREAKER_THRESHOLD ? nowMs + 5 * 60_000 : 0;
   const next: AsrBreakerState = { count, until, updated_at: nowMs };
   if (!prev || prev.count !== next.count || prev.until !== next.until) {
-    try { await kv.put(ASR_BREAKER_KV_KEY, JSON.stringify(next), { expirationTtl: ASR_KV_TTL_SECONDS }); } catch { /* KV满时不阻断 */ }
+    try { await budgetKvPut(kv, ASR_BREAKER_KV_KEY, JSON.stringify(next), { expirationTtl: ASR_KV_TTL_SECONDS }); } catch { /* KV满时不阻断 */ }
   }
   return until;
 }
@@ -144,7 +145,7 @@ export async function clearBreakerCount(
     const prev = JSON.parse(raw) as AsrBreakerState;
     if (!prev.count && !prev.until) return;
     if (prev.until > Date.now()) return; // 熔断期内不提前解除
-    await kv.put(ASR_BREAKER_KV_KEY, JSON.stringify({ count: 0, until: 0, updated_at: Date.now() }), { expirationTtl: ASR_KV_TTL_SECONDS });
+    await budgetKvPut(kv, ASR_BREAKER_KV_KEY, JSON.stringify({ count: 0, until: 0, updated_at: Date.now() }), { expirationTtl: ASR_KV_TTL_SECONDS });
   } catch { /* ignore */ }
 }
 
@@ -805,24 +806,28 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     const createAwaitingJob = async (waitUntil: number, lastError: string): Promise<Response> => {
       const jobId = crypto.randomUUID();
       try {
-        await env.DUANOS_KV.put(asrKvKey(jobId), JSON.stringify({
+        await budgetKvPut(env.DUANOS_KV, asrKvKey(jobId), JSON.stringify({
           interaction_id: 'pending-quota', file_uri: fileInfo.uri, mime_type: effectiveMime,
           attempts: 1, slices: slicePlan, duration_seconds: probedDuration ?? undefined,
           slice_index: 0, slice_attempts: 0, texts: [], audio_hash: audioHash,
-          awaiting_submit: true, last_error: lastError, next_retry_at: waitUntil,
+          awaiting_submit: true, priority: 'new', last_error: lastError, next_retry_at: waitUntil,
           created_at: new Date().toISOString(),
         }), { expirationTtl: ASR_KV_TTL_SECONDS });
       } catch {
         return openAiErrorResponse('KV write failed, retry later', 503, 'server_error');
       }
       if (audioHash) {
-        try { await env.DUANOS_KV.put(asrHashKvKey(audioHash), jobId, { expirationTtl: ASR_KV_TTL_SECONDS }); } catch { /* ignore */ }
+        try { await budgetKvPut(env.DUANOS_KV, asrHashKvKey(audioHash), jobId, { expirationTtl: ASR_KV_TTL_SECONDS }); } catch { /* ignore */ }
       }
       return new Response(JSON.stringify({ id: jobId, status: 'processing' }), { status: 202, headers: { 'Content-Type': 'application/json' } });
     };
     if (wantsAsync && env.DUANOS_KV) {
       const breaker = await readBreaker(env.DUANOS_KV);
       if (breaker) return createAwaitingJob(breaker.until, 'quota breaker open');
+      // 预算网关：新录音优先池；deny 只排队回 202，不提交上游不回错误
+      const budget = await checkBudget(env.DUANOS_KV, { priority: 'new' });
+      if (!budget.allowed) return createAwaitingJob(budget.retryAt ?? Date.now() + 60_000, `budget:${budget.reason}`);
+      await recordSubmission(env.DUANOS_KV, { priority: 'new' });
     }
 
     // 不在请求内对 429/503 立即重试：配额耗尽时 1/2/4 秒重试只会加剧风暴，
@@ -871,7 +876,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
       const jobId = crypto.randomUUID();
       try {
-        await env.DUANOS_KV.put(
+        await budgetKvPut(
+          env.DUANOS_KV,
           asrKvKey(jobId),
           JSON.stringify({
             interaction_id: interactionId,
@@ -884,6 +890,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
             slice_attempts: 1,
             texts: [],
             audio_hash: audioHash,
+            priority: 'new',
             created_at: new Date().toISOString(),
           }),
           { expirationTtl: ASR_KV_TTL_SECONDS },
@@ -894,7 +901,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       }
       if (audioHash) {
         try {
-          await env.DUANOS_KV.put(asrHashKvKey(audioHash), jobId, {
+          await budgetKvPut(env.DUANOS_KV, asrHashKvKey(audioHash), jobId, {
             expirationTtl: ASR_KV_TTL_SECONDS,
           });
         } catch {
