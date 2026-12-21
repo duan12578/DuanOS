@@ -145,8 +145,9 @@ test('sha256Hex stable for same audio bytes', async () => {
 
 // --- P0 止血：429/503 不计失败 + 全局熔断 ---
 import {
-  isDailyQuotaError, isTransientUpstreamStatus, nextQuotaResetAt, parseRetryInMs,
-  readBreaker, recordTransientHit, transientWaitUntil, ASR_BREAKER_KV_KEY,
+  isDailyQuotaError, isFreshJob, isTransientUpstreamStatus, nextQuotaResetAt, parseRetryInMs,
+  readBreaker, readBreakerCached, recordTransientHit, registerFreshJob, transientWaitUntil,
+  ASR_BREAKER_KV_KEY, _resetAsrPollCacheForTest,
 } from '../functions/api/fanear/asr/v1/audio/transcriptions.ts';
 import { onRequest as pollJob } from '../functions/api/fanear/asr/v1/audio/transcriptions/[id].ts';
 import { _resetBudgetMemForTest } from '../functions/api/fanear/asr/v1/audio/budget.ts';
@@ -254,6 +255,7 @@ test('poll: 429 daily does not increment fail_count; breaker poll is read-only; 
 
     // 模拟额度重置后：清等待与熔断，提交成功恢复推进（预算进程内状态一并重置，模拟时间已过）
     _resetBudgetMemForTest();
+    _resetAsrPollCacheForTest(); // 模拟熔断缓存已过期/新 isolate
     const after = { ...saved, next_retry_at: Date.now() - 1000 };
     kv.store.set('asr:job1', JSON.stringify(after));
     kv.store.delete(ASR_BREAKER_KV_KEY);
@@ -299,4 +301,64 @@ test('poll: per-minute 429 is not daily - short wait, no fail_count, no day-long
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+// --- 治 KV 读放大：熔断缓存 30s + 积压轮询短路零读 + fresh 保读 ---
+class CountingKv extends MockKv {
+  gets = new Map<string, number>();
+  async get(k: string) { this.gets.set(k, (this.gets.get(k) ?? 0) + 1); return super.get(k); }
+  getsOf(k: string) { return this.gets.get(k) ?? 0; }
+}
+
+test('poll short-circuit: breaker open + backlog job = zero task-key reads, 200 processing + Retry-After', async () => {
+  _resetBudgetMemForTest(); _resetAsrPollCacheForTest();
+  const kv = new CountingKv();
+  kv.store.set('asr:old1', JSON.stringify({ interaction_id: 'pending-quota', awaiting_submit: true, slices: [{ start: 0, end: 300 }] }));
+  kv.store.set(ASR_BREAKER_KV_KEY, JSON.stringify({ count: 3, until: Date.now() + 3600_000, updated_at: Date.now() }));
+  for (let i = 0; i < 5; i++) {
+    const res = await pollJob(pollCtx(kv as any, 'old1'));
+    assert.equal(res.status, 200);
+    assert.equal((await res.json() as any).status, 'processing');
+    assert.ok(Number(res.headers.get('Retry-After')) >= 60);
+  }
+  assert.equal(kv.getsOf('asr:old1'), 0); // 任务键零读
+  assert.equal(kv.getsOf(ASR_BREAKER_KV_KEY), 1); // 熔断键 30s 缓存只读一次
+  assert.equal(kv.puts, 0);
+  // 未知 id 同样短路（不回 404 触发 App 报错重试）
+  const res = await pollJob(pollCtx(kv as any, 'unknown-id'));
+  assert.equal((await res.json() as any).status, 'processing');
+  assert.equal(kv.getsOf('asr:unknown-id'), 0);
+});
+
+test('poll short-circuit: fresh job (120s) still reads task key and returns real state', async () => {
+  _resetBudgetMemForTest(); _resetAsrPollCacheForTest();
+  const kv = new CountingKv();
+  kv.store.set('asr:fresh1', JSON.stringify({
+    interaction_id: 'i1', slices: [{ start: 0, end: 300 }], slice_index: 1,
+    texts: ['你好'], completed_text: '你好',
+  }));
+  kv.store.set(ASR_BREAKER_KV_KEY, JSON.stringify({ count: 3, until: Date.now() + 3600_000, updated_at: Date.now() }));
+  registerFreshJob('fresh1');
+  assert.equal(isFreshJob('fresh1'), true);
+  assert.equal(isFreshJob('fresh1', Date.now() + 121_000), false);
+  const res = await pollJob(pollCtx(kv as any, 'fresh1'));
+  const body = await res.json() as any;
+  assert.equal(body.status, 'completed');
+  assert.equal(body.text, '你好');
+  assert.equal(kv.getsOf('asr:fresh1'), 1);
+});
+
+test('breaker cache: 30s TTL, expiry re-reads, breaker lift recovers polling', async () => {
+  _resetAsrPollCacheForTest();
+  const kv = new CountingKv();
+  const t0 = Date.now();
+  kv.store.set(ASR_BREAKER_KV_KEY, JSON.stringify({ count: 3, until: t0 + 3600_000, updated_at: t0 }));
+  assert.ok(await readBreakerCached(kv as any, t0));
+  assert.ok(await readBreakerCached(kv as any, t0 + 10_000));
+  assert.equal(kv.getsOf(ASR_BREAKER_KV_KEY), 1); // 缓存期内不重读
+  // 熔断解除后缓存过期重读到 null
+  kv.store.delete(ASR_BREAKER_KV_KEY);
+  assert.ok(await readBreakerCached(kv as any, t0 + 20_000)); // 未过期仍旧值
+  assert.equal(await readBreakerCached(kv as any, t0 + 31_000), null);
+  assert.equal(kv.getsOf(ASR_BREAKER_KV_KEY), 2);
 });

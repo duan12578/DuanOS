@@ -132,7 +132,71 @@ export async function recordTransientHit(
   if (!prev || prev.count !== next.count || prev.until !== next.until) {
     try { await budgetKvPut(kv, ASR_BREAKER_KV_KEY, JSON.stringify(next), { expirationTtl: ASR_KV_TTL_SECONDS }); } catch { /* KV满时不阻断 */ }
   }
+  // 同步本 isolate 熔断缓存，刚开的熔断立刻能短路轮询，不等 30s TTL
+  breakerCache = { state: until > nowMs ? next : null, fetchedAt: nowMs };
   return until;
+}
+
+// --- 治 KV 读放大（2026-12-21，Gemini 设计 + Grok 审核）---
+// 熔断期 App 对积压段高频轮询，旧路径每 poll 读任务键+熔断键 2 次，
+// 270 读/分钟，10 万/天读上限半天打满（12-20 晚已打满挡到次日 08:00）。
+// 改法：熔断状态 isolate 内缓存 30s；熔断开且非 fresh 段，GET 在读任务键
+// 之前直接回 200 processing + Retry-After，零 KV 读。
+// 取舍：保持 200 processing 不改 429——App 对 429 可能报错/触发重试风暴，
+// processing 是其既有等待语义，Retry-After 只是建议间隔。
+// 局限（Grok 指出）：内存缓存/fresh 集合只在本 isolate 有效，多 isolate
+// 各自缓存，效果打折；靠 30s TTL 把每 isolate 的熔断读压到 ≤2/分钟，
+// 积压轮询的任务键读则在每个 isolate 都被短路。短路计数随缓存刷新打日志监控。
+export const ASR_BREAKER_CACHE_TTL_MS = 30_000;
+export const ASR_FRESH_JOB_MS = 120_000;
+
+let breakerCache: { state: AsrBreakerState | null; fetchedAt: number } | null = null;
+let breakerShortCircuits = 0;
+const freshJobs = new Map<string, number>();
+
+export function registerFreshJob(id: string, nowMs = Date.now()): void {
+  freshJobs.set(id, nowMs);
+  if (freshJobs.size > 512) {
+    for (const [k, t] of freshJobs) if (nowMs - t > ASR_FRESH_JOB_MS) freshJobs.delete(k);
+  }
+}
+
+// 新段 120s 内保读：刚建的任务熔断期也要能读到真实状态（如已完成/失败），
+// 不被短路成假 processing。created_at 在任务键里、读它就违背短路目的，
+// 且 job id 是 UUID 无时间戳，故用 POST 时登记的内存 fresh 集合（Grok 方案）。
+// 未知 id（别的 isolate 建的/超过 120s）熔断期一律短路回 processing，
+// 风险是已完成段在熔断解除前拿不到文本——熔断本就意味着上游不可用，
+// 解除后首轮轮询即恢复真实状态，可接受。
+export function isFreshJob(id: string, nowMs = Date.now()): boolean {
+  const t = freshJobs.get(id);
+  return t !== undefined && nowMs - t <= ASR_FRESH_JOB_MS;
+}
+
+export async function readBreakerCached(
+  kv: { get(k: string): Promise<string | null> },
+  nowMs = Date.now(),
+): Promise<AsrBreakerState | null> {
+  if (breakerCache && nowMs - breakerCache.fetchedAt < ASR_BREAKER_CACHE_TTL_MS) {
+    const s = breakerCache.state;
+    return s && s.until > nowMs ? s : null;
+  }
+  if (breakerShortCircuits > 0) {
+    console.log(`[asr] breaker poll short-circuits in last cache window: ${breakerShortCircuits}`);
+    breakerShortCircuits = 0;
+  }
+  const state = await readBreaker(kv, nowMs);
+  breakerCache = { state, fetchedAt: nowMs };
+  return state;
+}
+
+export function noteBreakerShortCircuit(): void {
+  breakerShortCircuits++;
+}
+
+export function _resetAsrPollCacheForTest(): void {
+  breakerCache = null;
+  breakerShortCircuits = 0;
+  freshJobs.clear();
 }
 
 // 上游提交成功后清零连续计数（仅当有计数时写，避免每次成功都写 KV）
@@ -146,6 +210,7 @@ export async function clearBreakerCount(
     if (!prev.count && !prev.until) return;
     if (prev.until > Date.now()) return; // 熔断期内不提前解除
     await budgetKvPut(kv, ASR_BREAKER_KV_KEY, JSON.stringify({ count: 0, until: 0, updated_at: Date.now() }), { expirationTtl: ASR_KV_TTL_SECONDS });
+    breakerCache = { state: null, fetchedAt: Date.now() };
   } catch { /* ignore */ }
 }
 
@@ -819,6 +884,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       if (audioHash) {
         try { await budgetKvPut(env.DUANOS_KV, asrHashKvKey(audioHash), jobId, { expirationTtl: ASR_KV_TTL_SECONDS }); } catch { /* ignore */ }
       }
+      registerFreshJob(jobId);
       return new Response(JSON.stringify({ id: jobId, status: 'processing' }), { status: 202, headers: { 'Content-Type': 'application/json' } });
     };
     if (wantsAsync && env.DUANOS_KV) {
@@ -909,6 +975,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         }
       }
 
+      registerFreshJob(jobId);
       return new Response(
         JSON.stringify({
           id: jobId,
