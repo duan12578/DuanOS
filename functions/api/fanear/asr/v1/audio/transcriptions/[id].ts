@@ -5,8 +5,10 @@ import {
   authenticate,
   clearBreakerCount,
   isDailyQuotaError,
+  isFreshJob,
   isTransientUpstreamStatus,
-  readBreaker,
+  noteBreakerShortCircuit,
+  readBreakerCached,
   recordTransientHit,
   transientWaitUntil,
   groupWordsToSegments,
@@ -50,11 +52,13 @@ const MAX_SLICE_ATTEMPTS = 4;
 // 单任务失败总上限：防止上游持续拒绝时轮询无限重试烧 KV 写入配额
 const MAX_JOB_FAILURES = 12;
 
-function processingResponse(id: string): Response {
-  return new Response(JSON.stringify({ id, status: 'processing' }), {
-    status: 200,
-    headers: { 'Content-Type': 'application/json' },
-  });
+function processingResponse(id: string, retryAfterSeconds?: number): Response {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (retryAfterSeconds && retryAfterSeconds > 0) headers['Retry-After'] = String(retryAfterSeconds);
+  return new Response(
+    JSON.stringify({ id, status: 'processing', ...(retryAfterSeconds ? { retry_after_seconds: retryAfterSeconds } : {}) }),
+    { status: 200, headers },
+  );
 }
 
 function completedResponse(id: string, text: string, duration: number): Response {
@@ -99,6 +103,16 @@ export async function onRequest(context: PagesContext): Promise<Response> {
   }
   if (!env.DUANOS_KV) {
     return openAiErrorResponse('Service not configured', 503, 'server_error');
+  }
+
+  // 治 KV 读放大：熔断开且非 fresh（新段 120s 保读）时，在读任务键之前
+  // 短路回 200 processing + Retry-After，零 KV 读（熔断状态走 30s 内存缓存）。
+  // 未知 id 同样短路：已完成段熔断期拿不到文本，解除后首轮恢复，可接受。
+  const breaker = await readBreakerCached(env.DUANOS_KV);
+  if (breaker && !isFreshJob(id)) {
+    noteBreakerShortCircuit();
+    const retryAfter = Math.min(3600, Math.max(60, Math.ceil((breaker.until - Date.now()) / 1000)));
+    return processingResponse(id, retryAfter);
   }
 
   const kvKey = asrKvKey(id);
@@ -162,8 +176,10 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     return processingResponse(id);
   }
   // 全局熔断期轮询纯只读：不查上游、不提交、不写 KV，重置后自动恢复推进
-  if (await readBreaker(env.DUANOS_KV)) {
-    return processingResponse(id);
+  // （fresh 段走到这里：已读任务键保真实状态，但仍不推进）
+  if (breaker) {
+    const retryAfter = Math.min(3600, Math.max(60, Math.ceil((breaker.until - Date.now()) / 1000)));
+    return processingResponse(id, retryAfter);
   }
 
   const saveJob = async (next: AsrJobRecord): Promise<void> => {
