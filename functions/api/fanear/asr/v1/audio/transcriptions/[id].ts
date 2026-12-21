@@ -23,7 +23,7 @@ import {
   truncateDetail,
   type AsrSlice,
 } from '../transcriptions.ts';
-import { budgetKvPut, checkBudget, isNewRecordingTask, recordSubmission } from '../budget.ts';
+import { budgetKvPut, budgetRetryAfterSeconds, checkBudget, isNewRecordingTask, recordSubmission } from '../budget.ts';
 
 interface AsrJobRecord {
   interaction_id: string;
@@ -171,9 +171,11 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     const dur = job.slices?.[job.slices.length - 1]?.end ?? job.duration_seconds ?? 0;
     return completedResponse(id, job.completed_text, dur);
   }
-  // 失败退避期内只回 processing，不查上游不重提不写 KV，防重试风暴
+  // 失败退避期内只回 processing + Retry-After，不查上游不重提不写 KV。
+  // 旧 next_retry_at 已过期则忽略不卡任务：直接走推进路径（预算 deny 时
+  // 零写回 processing，见下），不因存量字段把任务永久挡住。
   if (job.next_retry_at && Date.now() < job.next_retry_at) {
-    return processingResponse(id);
+    return processingResponse(id, budgetRetryAfterSeconds(job.next_retry_at));
   }
   // 全局熔断期轮询纯只读：不查上游、不提交、不写 KV，重置后自动恢复推进
   // （fresh 段走到这里：已读任务键保真实状态，但仍不推进）
@@ -235,12 +237,16 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     return { quota_hits: hits, next_retry_at: transientWaitUntil(daily, hits, Date.now(), submitted.detail ?? ''), last_error: submitted.error };
   };
 
-  // 预算 deny 字段：awaiting 排队等 retryAt，不计 fail_count/quota_hits
-  const budgetFields = (
+  // 预算 deny（治写放大 A）：不写任务键、不落 next_retry_at，只回
+  // 200 processing + Retry-After（固定窗口）。旧版每次 deny saveJob 写
+  // next_retry_at，App 高频轮询把 KV 写配额烧满（2026-12-21 实测超限）。
+  // 例外：分支已有进度（texts/slices 推进）必须落盘一次防重复拼接，
+  // 那次保存不带 next_retry_at，之后轮询走 awaiting 分支 deny 零写。
+  const budgetDeny = (
     submitted: { budgetReason?: string; budgetRetryAt?: number },
-  ): { awaiting_submit: true; next_retry_at: number; last_error: string } | null =>
+  ): { retryAfterSeconds: number; last_error: string } | null =>
     submitted.budgetReason
-      ? { awaiting_submit: true, next_retry_at: submitted.budgetRetryAt ?? Date.now() + 60_000, last_error: `budget:${submitted.budgetReason}` }
+      ? { retryAfterSeconds: budgetRetryAfterSeconds(submitted.budgetRetryAt), last_error: `budget:${submitted.budgetReason}` }
       : null;
 
   try {
@@ -257,13 +263,10 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       if (submitted.id) {
         await saveJob({ ...job, interaction_id: submitted.id, awaiting_submit: undefined, slice_attempts: 1, next_retry_at: undefined });
       } else {
-        const bf = budgetFields(submitted);
+        const bf = budgetDeny(submitted);
         if (bf) {
-          // 已排队同 reason 且等待未缩短则不重复 put，防轮询烧 KV
-          if (!(job.last_error === bf.last_error && (job.next_retry_at ?? 0) >= bf.next_retry_at)) {
-            await saveJob({ ...job, ...bf });
-          }
-          return processingResponse(id);
+          // 纯排队 deny 零写：任务状态不变，只回 Retry-After
+          return processingResponse(id, bf.retryAfterSeconds);
         }
         const tf = await transientFields(submitted);
         if (tf) {
@@ -355,7 +358,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         const submitted = await submitInteraction(
           sliceInteractionPayload(job.file_uri, job.mime_type || 'audio/mp4', nextSlices[index]),
         );
-        const bf = submitted.id ? null : budgetFields(submitted);
+        const bf = submitted.id ? null : budgetDeny(submitted);
         const tf = submitted.id || bf ? null : await transientFields(submitted);
         await saveJob({
           ...job,
@@ -367,9 +370,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
           fail_count: failCount,
           quota_hits: tf?.quota_hits ?? job.quota_hits,
           last_error: submitted.error ?? lastError,
-          next_retry_at: bf?.next_retry_at ?? tf?.next_retry_at ?? backoffUntil(failCount),
+          next_retry_at: bf ? undefined : tf?.next_retry_at ?? backoffUntil(failCount),
         });
-        return processingResponse(id);
+        return processingResponse(id, bf?.retryAfterSeconds);
       }
       const texts = [...(job.texts ?? []), transcript];
       const nextIndex = index + 1;
@@ -388,7 +391,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
             sliceInteractionPayload(job.file_uri, job.mime_type || 'audio/mp4', slices[nextIndex]),
           )
         : { id: null, error: 'missing file_uri' };
-      const bf = submitted.id ? null : budgetFields(submitted);
+      const bf = submitted.id ? null : budgetDeny(submitted);
       const tf = submitted.id || bf ? null : await transientFields(submitted);
       const failCount = submitted.id || tf || bf ? job.fail_count : (job.fail_count ?? 0) + 1;
       await saveJob({
@@ -401,9 +404,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         fail_count: failCount,
         quota_hits: tf?.quota_hits ?? job.quota_hits,
         last_error: submitted.error ?? job.last_error,
-        next_retry_at: submitted.id ? undefined : bf?.next_retry_at ?? tf?.next_retry_at ?? backoffUntil(failCount ?? 1),
+        next_retry_at: submitted.id || bf ? undefined : tf?.next_retry_at ?? backoffUntil(failCount ?? 1),
       });
-      return processingResponse(id);
+      return processingResponse(id, bf?.retryAfterSeconds);
     }
 
     if (status === 'incomplete' || status === 'failed' || status === 'cancelled') {
@@ -419,7 +422,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
           const submitted = await submitInteraction(
             sliceInteractionPayload(job.file_uri, job.mime_type || 'audio/mp4', slices[0]),
           );
-          const bf = submitted.id ? null : budgetFields(submitted);
+          const bf = submitted.id ? null : budgetDeny(submitted);
           const tf = submitted.id || bf ? null : await transientFields(submitted);
           await saveJob({
             ...job,
@@ -432,9 +435,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
             texts: [],
             quota_hits: tf?.quota_hits ?? job.quota_hits,
             last_error: submitted.error ?? job.last_error,
-            next_retry_at: submitted.id ? undefined : bf?.next_retry_at ?? tf?.next_retry_at ?? backoffUntil((job.fail_count ?? 0) + 1),
+            next_retry_at: submitted.id || bf ? undefined : tf?.next_retry_at ?? backoffUntil((job.fail_count ?? 0) + 1),
           });
-          return processingResponse(id);
+          return processingResponse(id, bf?.retryAfterSeconds);
         }
         return failedResponse(id, truncateDetail(rawErr, apiKey));
       }
@@ -467,7 +470,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       );
       // 提交失败也必须计数并保留原切片，且置 awaiting_submit：下次只重提，
       // 不再查旧 failed interaction 把同一失败重复计数烧 KV。
-      const bf = submitted.id ? null : budgetFields(submitted);
+      const bf = submitted.id ? null : budgetDeny(submitted);
       const tf = submitted.id || bf ? null : await transientFields(submitted);
       await saveJob({
         ...job,
@@ -479,9 +482,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         fail_count: failCount,
         quota_hits: tf?.quota_hits ?? job.quota_hits,
         last_error: submitted.error ?? lastError,
-        next_retry_at: bf?.next_retry_at ?? tf?.next_retry_at ?? backoffUntil(failCount),
+        next_retry_at: bf ? undefined : tf?.next_retry_at ?? backoffUntil(failCount),
       });
-      return processingResponse(id);
+      return processingResponse(id, bf?.retryAfterSeconds);
     }
 
     return processingResponse(id);

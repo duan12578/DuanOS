@@ -1,8 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  _resetBudgetMemForTest, budgetKvPut, checkBudget, getMsUntilNextPacificMidnight,
-  getPacificDayKey, isNewRecordingTask, recordSubmission,
+  _resetBudgetMemForTest, budgetKvPut, budgetRetryAfterSeconds, checkBudget,
+  getMsUntilNextPacificMidnight, getPacificDayKey, getUtcDayKey,
+  isNewRecordingTask, recordSubmission,
 } from '../functions/api/fanear/asr/v1/audio/budget.ts';
 import { onRequest as pollJob } from '../functions/api/fanear/asr/v1/audio/transcriptions/[id].ts';
 
@@ -18,7 +19,11 @@ const NOW = Date.parse('2026-12-20T12:00:00Z'); // 北京20:00，太平洋04:00
 function seedBudget(kv: MockKv, s: { total?: number; backlog?: number; kvPuts?: number }, nowMs = NOW) {
   const day = getPacificDayKey(nowMs);
   kv.store.set(`asr-budget:${day}`, JSON.stringify({
-    day, total: s.total ?? 0, backlog: s.backlog ?? 0, kvPuts: s.kvPuts ?? 0, updated_at: nowMs,
+    day, total: s.total ?? 0, backlog: s.backlog ?? 0, updated_at: nowMs,
+  }));
+  const kvDay = getUtcDayKey(nowMs);
+  kv.store.set(`asr-kvputs:${kvDay}`, JSON.stringify({
+    day: kvDay, kvPuts: s.kvPuts ?? 0, updated_at: nowMs,
   }));
 }
 
@@ -96,22 +101,22 @@ test('merge stale KV does not roll back or double count', async () => {
   _resetBudgetMemForTest();
   const kv = new MockKv();
   seedBudget(kv, { total: 10, backlog: 5, kvPuts: 10 });
-  // 本 isolate 提交 3 次触发 flush（脏>=3）：KV 应为 13 而非双计
-  for (let i = 0; i < 3; i++) {
+  // 本 isolate 提交 10 次触发 flush（脏>=10）：KV 应为 20 而非双计
+  for (let i = 0; i < 10; i++) {
     await recordSubmission(kv as any, { priority: 'backlog', nowMs: NOW + i * 4000 });
   }
   const flushed = JSON.parse(kv.store.get(`asr-budget:${getPacificDayKey(NOW)}`)!);
-  assert.equal(flushed.total, 13);
-  assert.equal(flushed.backlog, 8);
+  assert.equal(flushed.total, 20);
+  assert.equal(flushed.backlog, 15);
   // KV 最终一致读到旧值（stale）时 snapshot 不倒退：再提交后总数继续涨
   seedBudget(kv, { total: 10, backlog: 5, kvPuts: 10 });
-  await recordSubmission(kv as any, { priority: 'new', nowMs: NOW + 40_000 }); // 超刷新间隔，触发重读合并
-  const decision = await checkBudget(kv as any, { priority: 'new', nowMs: NOW + 50_000 });
+  await recordSubmission(kv as any, { priority: 'new', nowMs: NOW + 70_000 }); // 超刷新间隔，触发重读合并
+  const decision = await checkBudget(kv as any, { priority: 'new', nowMs: NOW + 80_000 });
   assert.equal(decision.allowed, true);
   // 其他 isolate 已推进 KV 到 249 时合并吸收，下一次提交后撞硬上限
   seedBudget(kv, { total: 249, backlog: 0, kvPuts: 10 });
-  await recordSubmission(kv as any, { priority: 'new', nowMs: NOW + 80_000 });
-  assert.equal((await checkBudget(kv as any, { priority: 'new', nowMs: NOW + 90_000 })).reason, 'daily-hard-250');
+  await recordSubmission(kv as any, { priority: 'new', nowMs: NOW + 110_000 });
+  assert.equal((await checkBudget(kv as any, { priority: 'new', nowMs: NOW + 120_000 })).reason, 'daily-hard-250');
 });
 
 test('isNewRecordingTask: priority new same pacific day; overnight becomes backlog', () => {
@@ -143,7 +148,7 @@ function pollCtx(kv: MockKv, id: string): any {
   };
 }
 
-test('poll: backlog over pool queues without upstream call or fail_count; waiting poll zero puts', async () => {
+test('poll: budget deny zero task writes + Retry-After; expired next_retry ignored', async () => {
   _resetBudgetMemForTest();
   const kv = new MockKv();
   seedBudget(kv, { total: 100, backlog: 60 }, Date.now());
@@ -151,6 +156,7 @@ test('poll: backlog over pool queues without upstream call or fail_count; waitin
     interaction_id: 'pending-quota', file_uri: 'https://example/file', mime_type: 'audio/mp4',
     attempts: 1, slices: [{ start: 0, end: 300 }], slice_index: 0, slice_attempts: 0,
     texts: [], awaiting_submit: true, fail_count: 5,
+    next_retry_at: Date.now() - 3600_000, // 旧 next_retry 已过期，不卡任务
     created_at: new Date(Date.now() - 48 * 3600_000).toISOString(), // 旧段=积压
   };
   kv.store.set('asr:job-budget', JSON.stringify(job));
@@ -158,15 +164,18 @@ test('poll: backlog over pool queues without upstream call or fail_count; waitin
   let fetchCalls = 0;
   try {
     globalThis.fetch = (async () => { fetchCalls++; throw new Error('should not call upstream'); }) as any;
+    const putsBefore = kv.puts;
     const res = await pollJob(pollCtx(kv, 'job-budget'));
+    assert.equal(res.status, 200);
     assert.equal((await res.json() as any).status, 'processing');
+    assert.ok(Number(res.headers.get('Retry-After')) >= 20);
     assert.equal(fetchCalls, 0);
+    // deny 零写：任务键原样（fail_count/next_retry_at 都不动）、零 put
+    assert.equal(kv.puts, putsBefore);
     const saved = JSON.parse(kv.store.get('asr:job-budget')!);
     assert.equal(saved.fail_count, 5);
-    assert.equal(saved.last_error, 'budget:backlog-pool-60');
-    assert.ok(saved.next_retry_at > Date.now() + 3600_000);
-    // 等待期轮询：零上游、零 KV put
-    const putsBefore = kv.puts;
+    assert.ok(saved.next_retry_at < Date.now());
+    // 反复轮询仍零写
     const res2 = await pollJob(pollCtx(kv, 'job-budget'));
     assert.equal((await res2.json() as any).status, 'processing');
     assert.equal(fetchCalls, 0);
@@ -174,4 +183,43 @@ test('poll: backlog over pool queues without upstream call or fail_count; waitin
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+test('kvPuts UTC day switch resets brake; pacific counters unaffected', async () => {
+  _resetBudgetMemForTest();
+  const kv = new MockKv();
+  const beforeUtc = Date.parse('2026-12-20T23:30:00Z'); // UTC 12-20，太平洋 12-20 15:30
+  seedBudget(kv, { total: 10, kvPuts: 980 }, beforeUtc);
+  assert.equal((await checkBudget(kv as any, { priority: 'new', nowMs: beforeUtc })).reason, 'kv-hard-980');
+  const afterUtc = Date.parse('2026-12-21T00:30:00Z'); // UTC 12-21，太平洋仍 12-20
+  assert.equal((await checkBudget(kv as any, { priority: 'new', nowMs: afterUtc })).allowed, true);
+});
+
+test('flush threshold dirty>=10 or 60s; near KV limit aggressive dirty>=3', async () => {
+  _resetBudgetMemForTest();
+  const kv = new MockKv();
+  seedBudget(kv, { total: 0, kvPuts: 0 });
+  for (let i = 0; i < 9; i++) {
+    await recordSubmission(kv as any, { priority: 'new', nowMs: NOW + i * 4000 });
+  }
+  assert.equal(kv.puts, 0); // 脏 9 <10 且未满 60s，不 flush
+  await recordSubmission(kv as any, { priority: 'new', nowMs: NOW + 36_000 });
+  assert.ok(kv.puts >= 1); // 脏 10 触发 flush
+  const flushed = JSON.parse(kv.store.get(`asr-budget:${getPacificDayKey(NOW)}`)!);
+  assert.equal(flushed.total, 10);
+
+  _resetBudgetMemForTest();
+  const kv2 = new MockKv();
+  seedBudget(kv2, { total: 0, kvPuts: 700 }); // 接近限额
+  for (let i = 0; i < 3; i++) {
+    await recordSubmission(kv2 as any, { priority: 'new', nowMs: NOW + i * 4000 });
+  }
+  assert.ok(kv2.puts >= 1); // 激进 flush 脏>=3
+});
+
+test('budgetRetryAfterSeconds fixed window clamp', () => {
+  assert.equal(budgetRetryAfterSeconds(NOW + 90_000, NOW), 90);
+  assert.equal(budgetRetryAfterSeconds(NOW + 1000, NOW), 20);
+  assert.equal(budgetRetryAfterSeconds(NOW + 10 * 3600_000, NOW), 3600);
+  assert.equal(budgetRetryAfterSeconds(undefined, NOW), 60);
 });

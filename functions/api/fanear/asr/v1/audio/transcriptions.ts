@@ -101,12 +101,17 @@ export function nextQuotaResetAt(nowMs: number): number {
 export interface AsrBreakerState { count: number; until: number; updated_at: number }
 
 export async function readBreaker(kv: { get(k: string): Promise<string | null> }, nowMs = Date.now()): Promise<AsrBreakerState | null> {
+  const rawState = await readBreakerRaw(kv);
+  return rawState && rawState.until > nowMs ? rawState : null;
+}
+
+// 原始熔断状态（含已过期但 count>0）：clearBreakerCount 靠它判断要不要写
+async function readBreakerRaw(kv: { get(k: string): Promise<string | null> }): Promise<AsrBreakerState | null> {
   try {
     const raw = await kv.get(ASR_BREAKER_KV_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as AsrBreakerState;
-    if (typeof parsed.until !== 'number') return null;
-    return parsed.until > nowMs ? parsed : null;
+    return typeof parsed.until === 'number' ? parsed : null;
   } catch { return null; }
 }
 
@@ -184,9 +189,9 @@ export async function readBreakerCached(
     console.log(`[asr] breaker poll short-circuits in last cache window: ${breakerShortCircuits}`);
     breakerShortCircuits = 0;
   }
-  const state = await readBreaker(kv, nowMs);
-  breakerCache = { state, fetchedAt: nowMs };
-  return state;
+  const rawState = await readBreakerRaw(kv);
+  breakerCache = { state: rawState, fetchedAt: nowMs };
+  return rawState && rawState.until > nowMs ? rawState : null;
 }
 
 export function noteBreakerShortCircuit(): void {
@@ -199,18 +204,25 @@ export function _resetAsrPollCacheForTest(): void {
   freshJobs.clear();
 }
 
-// 上游提交成功后清零连续计数（仅当有计数时写，避免每次成功都写 KV）
+// 上游提交成功后清零连续计数（治写放大 C）：仅 count>0 才写 KV，
+// 判断优先走内存缓存——缓存新鲜且 count=0/无状态时零读零写；
+// 旧版每次成功都读熔断键、count 非零还写，成功路径本身烧配额。
 export async function clearBreakerCount(
   kv: { get(k: string): Promise<string | null>; put(k: string, v: string, o?: { expirationTtl?: number }): Promise<void> },
+  nowMs = Date.now(),
 ): Promise<void> {
   try {
-    const raw = await kv.get(ASR_BREAKER_KV_KEY);
-    if (!raw) return;
-    const prev = JSON.parse(raw) as AsrBreakerState;
-    if (!prev.count && !prev.until) return;
-    if (prev.until > Date.now()) return; // 熔断期内不提前解除
-    await budgetKvPut(kv, ASR_BREAKER_KV_KEY, JSON.stringify({ count: 0, until: 0, updated_at: Date.now() }), { expirationTtl: ASR_KV_TTL_SECONDS });
-    breakerCache = { state: null, fetchedAt: Date.now() };
+    let prev: AsrBreakerState | null;
+    if (breakerCache && nowMs - breakerCache.fetchedAt < ASR_BREAKER_CACHE_TTL_MS) {
+      prev = breakerCache.state;
+    } else {
+      prev = await readBreakerRaw(kv);
+      breakerCache = { state: prev, fetchedAt: nowMs };
+    }
+    if (!prev || !prev.count) return; // count=0 不写
+    if (prev.until > nowMs) return; // 熔断期内不提前解除
+    await budgetKvPut(kv, ASR_BREAKER_KV_KEY, JSON.stringify({ count: 0, until: 0, updated_at: nowMs }), { expirationTtl: ASR_KV_TTL_SECONDS });
+    breakerCache = { state: { count: 0, until: 0, updated_at: nowMs }, fetchedAt: nowMs };
   } catch { /* ignore */ }
 }
 

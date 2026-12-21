@@ -1,9 +1,16 @@
 // 预算网关（2026-12-20 第13次会议 P0 第二步；Gemini 设计 + Grok 审核修正）
-// 日级计数存 KV（asr-budget:<太平洋日>）为硬限制；分钟级限速是进程内
-// 软限制——多 isolate 不共享内存，无法精确全局限速，只作削峰，注释明示。
+// 日级计数存 KV 为硬限制；分钟级限速是进程内软限制——多 isolate 不共享
+// 内存，无法精确全局限速，只作削峰，注释明示。
 // 参数：日硬上限 250（免费 300 留缓冲）、积压池 60/天、新录音优先、
 // 20/min 软限、最小提交间隔 3.5s（deny 等待至少 20s，防轮询空转写 KV）、
-// KV 写入 700 停积压 / 900 只保新录音 / 980 硬停（KV 配额按 UTC 日重置）。
+// KV 写入 700 停积压 / 900 只保新录音 / 980 硬停。
+// 治写放大（2026-12-21，Gemini 方案 + Grok 修改后通过）：
+// B. kvPuts 单独按 UTC 日计数（asr-kvputs:<UTC日>），与太平洋日提交计数
+//    解耦——旧版 kvPuts 随太平洋日键走，UTC 08:00 北京重置后计数不归零、
+//    刹车口径错位。切换当日旧键 kvPuts 不迁移、接受清零（当日 KV 已超限
+//    被挡，清零只影响刹车判断不影响真实配额，次日 UTC 口径即准确）。
+// D. flush 节流：脏>=10 或 60s；接近 KV 限额（>=700）激进 flush
+//    （脏>=3 或 15s），刹车判断要准，宁可多写几次计数键。
 
 export interface BudgetKv {
   get(k: string): Promise<string | null>;
@@ -27,8 +34,25 @@ export interface BudgetState {
   day: string;
   total: number;
   backlog: number;
+  updated_at: number;
+}
+
+export interface KvPutsState {
+  day: string; // UTC 日
   kvPuts: number;
   updated_at: number;
+}
+
+export function getUtcDayKey(nowMs: number): string {
+  return new Date(nowMs).toISOString().slice(0, 10);
+}
+
+// deny 的 Retry-After 秒数：retryAt 是固定窗口（UTC/太平洋午夜或分钟边界），
+// 同一窗口内多次 deny 返回递减的剩余秒数，不随轮询漂移；下限 20s 防空转，
+// 上限 3600s 防 App 长睡错过恢复。
+export function budgetRetryAfterSeconds(retryAt: number | undefined, nowMs = Date.now()): number {
+  const waitMs = (retryAt ?? nowMs + 60_000) - nowMs;
+  return Math.min(3600, Math.max(20, Math.ceil(waitMs / 1000)));
 }
 
 export interface BudgetDecision {
@@ -80,9 +104,12 @@ function nextUtcMidnight(nowMs: number): number {
 // KV 含其他 isolate 增量时吸收之（dirty 是本机未落盘量、不在 KV 中，不双计）；
 // KV 最终一致读到旧值时 max 防倒退。flush 后 snapshot=落盘值、dirty 清零。
 interface MemState {
-  day: string;
-  snapshot: { total: number; backlog: number; kvPuts: number };
-  dirty: { total: number; backlog: number; kvPuts: number };
+  day: string; // 太平洋日（提交计数）
+  kvDay: string; // UTC 日（KV 写入计数）
+  snapshot: { total: number; backlog: number };
+  dirty: { total: number; backlog: number };
+  snapshotKvPuts: number;
+  dirtyKvPuts: number;
   lastFlushAt: number;
   lastRefreshAt: number;
   lastSubmitAt: number;
@@ -95,11 +122,14 @@ export function _resetBudgetMemForTest(): void {
   mem = null;
 }
 
-function freshMem(day: string, nowMs: number): MemState {
+function freshMem(day: string, kvDay: string, nowMs: number): MemState {
   return {
     day,
-    snapshot: { total: 0, backlog: 0, kvPuts: 0 },
-    dirty: { total: 0, backlog: 0, kvPuts: 0 },
+    kvDay,
+    snapshot: { total: 0, backlog: 0 },
+    dirty: { total: 0, backlog: 0 },
+    snapshotKvPuts: 0,
+    dirtyKvPuts: 0,
     lastFlushAt: nowMs,
     lastRefreshAt: 0,
     lastSubmitAt: 0,
@@ -111,14 +141,28 @@ function effective(m: MemState): { total: number; backlog: number; kvPuts: numbe
   return {
     total: m.snapshot.total + m.dirty.total,
     backlog: m.snapshot.backlog + m.dirty.backlog,
-    kvPuts: m.snapshot.kvPuts + m.dirty.kvPuts,
+    kvPuts: m.snapshotKvPuts + m.dirtyKvPuts,
   };
 }
 
 async function ensureState(kv: BudgetKv, nowMs: number): Promise<MemState> {
   const day = getPacificDayKey(nowMs);
-  if (!mem || mem.day !== day) mem = freshMem(day, nowMs);
+  const kvDay = getUtcDayKey(nowMs);
+  if (!mem) mem = freshMem(day, kvDay, nowMs);
   const m = mem;
+  // 太平洋日切换只清提交计数，UTC 日切换只清 kvPuts，互不影响
+  if (m.day !== day) {
+    m.day = day;
+    m.snapshot = { total: 0, backlog: 0 };
+    m.dirty = { total: 0, backlog: 0 };
+    m.lastRefreshAt = 0;
+  }
+  if (m.kvDay !== kvDay) {
+    m.kvDay = kvDay;
+    m.snapshotKvPuts = 0;
+    m.dirtyKvPuts = 0;
+    m.lastRefreshAt = 0;
+  }
   if (nowMs - m.lastRefreshAt >= STATE_REFRESH_MS) {
     m.lastRefreshAt = nowMs;
     try {
@@ -128,7 +172,13 @@ async function ensureState(kv: BudgetKv, nowMs: number): Promise<MemState> {
         if (s.day === day) {
           m.snapshot.total = Math.max(m.snapshot.total, Number(s.total) || 0);
           m.snapshot.backlog = Math.max(m.snapshot.backlog, Number(s.backlog) || 0);
-          m.snapshot.kvPuts = Math.max(m.snapshot.kvPuts, Number(s.kvPuts) || 0);
+        }
+      }
+      const rawKv = await kv.get(`asr-kvputs:${kvDay}`);
+      if (rawKv) {
+        const s = JSON.parse(rawKv) as Partial<KvPutsState>;
+        if (s.day === kvDay) {
+          m.snapshotKvPuts = Math.max(m.snapshotKvPuts, Number(s.kvPuts) || 0);
         }
       }
     } catch { /* KV 读失败用进程内计数，不阻断 */ }
@@ -137,20 +187,31 @@ async function ensureState(kv: BudgetKv, nowMs: number): Promise<MemState> {
 }
 
 async function maybeFlush(kv: BudgetKv, m: MemState, nowMs: number, force = false): Promise<void> {
-  const dirtyTotal = m.dirty.total + m.dirty.kvPuts; // backlog 是 total 子集，不重复计
+  const dirtyTotal = m.dirty.total + m.dirtyKvPuts; // backlog 是 total 子集，不重复计
   if (dirtyTotal === 0) return;
   const eff = effective(m);
-  // 计数节流：脏>=3 或 15s；KV 写入已高（>=700）时 >=10 或 60s，计数本身少烧 KV
-  const [dirtyThreshold, intervalMs] = eff.kvPuts >= BUDGET_KV_STOP_BACKLOG ? [10, 60_000] : [3, 15_000];
+  // D. flush 节流：脏>=10 或 60s；接近 KV 限额（>=700）激进 flush 脏>=3 或 15s
+  const [dirtyThreshold, intervalMs] = eff.kvPuts >= BUDGET_KV_STOP_BACKLOG ? [3, 15_000] : [10, 60_000];
   if (!force && dirtyTotal < dirtyThreshold && nowMs - m.lastFlushAt < intervalMs) return;
-  m.dirty.kvPuts += 1; // flush 自身这次 put 也计数
-  const state: BudgetState = { day: m.day, ...effective(m), updated_at: nowMs };
+  const writeBudget = m.dirty.total > 0;
+  // flush 自身的 put 也计数：预算键（有提交增量时）+ kvputs 键恒写
+  m.dirtyKvPuts += writeBudget ? 2 : 1;
+  const effAfter = effective(m);
   try {
-    await kv.put(`asr-budget:${m.day}`, JSON.stringify(state), { expirationTtl: BUDGET_TTL_SECONDS });
-    m.snapshot = { total: state.total, backlog: state.backlog, kvPuts: state.kvPuts };
-    m.dirty = { total: 0, backlog: 0, kvPuts: 0 };
+    if (writeBudget) {
+      const state: BudgetState = {
+        day: m.day, total: effAfter.total, backlog: effAfter.backlog, updated_at: nowMs,
+      };
+      await kv.put(`asr-budget:${m.day}`, JSON.stringify(state), { expirationTtl: BUDGET_TTL_SECONDS });
+    }
+    const kvState: KvPutsState = { day: m.kvDay, kvPuts: effAfter.kvPuts, updated_at: nowMs };
+    await kv.put(`asr-kvputs:${m.kvDay}`, JSON.stringify(kvState), { expirationTtl: BUDGET_TTL_SECONDS });
+    m.snapshot = { total: effAfter.total, backlog: effAfter.backlog };
+    m.dirty = { total: 0, backlog: 0 };
+    m.snapshotKvPuts = effAfter.kvPuts;
+    m.dirtyKvPuts = 0;
     m.lastFlushAt = nowMs;
-  } catch { /* KV 满时保留 dirty，下次再刷 */ }
+  } catch { /* KV 满时保留 dirty，下次再刷（计数偏保守可接受） */ }
 }
 
 // 所有 ASR KV put 的统一封装：自动 trackKvPut，禁止裸 put（Grok 审核 P0）。
@@ -158,14 +219,14 @@ export async function budgetKvPut(
   kv: BudgetKv, key: string, value: string, opts?: { expirationTtl?: number }, nowMs = Date.now(),
 ): Promise<void> {
   const m = await ensureState(kv, nowMs);
-  m.dirty.kvPuts += 1;
+  m.dirtyKvPuts += 1;
   await kv.put(key, value, opts);
   await maybeFlush(kv, m, nowMs);
 }
 
 export async function trackKvPut(kv: BudgetKv, nowMs = Date.now()): Promise<void> {
   const m = await ensureState(kv, nowMs);
-  m.dirty.kvPuts += 1;
+  m.dirtyKvPuts += 1;
   await maybeFlush(kv, m, nowMs);
 }
 
@@ -208,11 +269,14 @@ export async function checkBudget(
   }
   // 分钟级软限制（多 isolate 不共享，只削峰；日级 KV 计数才是硬限制）
   m.submitTimes = m.submitTimes.filter((t) => nowMs - t < 60_000);
+  // 分钟类 deny 对齐到固定分钟窗口（至少等 BUDGET_DENY_WAIT_MS），
+  // 同窗口多次轮询 retryAt 不漂移，App 按 Retry-After 退避不空转
+  const minuteWindowRetry = Math.ceil((nowMs + BUDGET_DENY_WAIT_MS) / 60_000) * 60_000;
   if (m.submitTimes.length >= BUDGET_PER_MINUTE_SOFT) {
-    return { allowed: false, reason: 'minute-soft-20', retryAt: nowMs + BUDGET_DENY_WAIT_MS };
+    return { allowed: false, reason: 'minute-soft-20', retryAt: minuteWindowRetry };
   }
   if (m.lastSubmitAt && nowMs - m.lastSubmitAt < BUDGET_MIN_INTERVAL_MS) {
-    return { allowed: false, reason: 'min-interval', retryAt: nowMs + BUDGET_DENY_WAIT_MS };
+    return { allowed: false, reason: 'min-interval', retryAt: minuteWindowRetry };
   }
   return { allowed: true };
 }
