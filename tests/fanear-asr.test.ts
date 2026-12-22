@@ -362,3 +362,46 @@ test('breaker cache: 30s TTL, expiry re-reads, breaker lift recovers polling', a
   assert.equal(await readBreakerCached(kv as any, t0 + 31_000), null);
   assert.equal(kv.getsOf(ASR_BREAKER_KV_KEY), 2);
 });
+
+test('poll: unknown/invalid id = 200 status failed + error_code + no-store (not 404)', async () => {
+  _resetBudgetMemForTest(); _resetAsrPollCacheForTest();
+  const kv = new MockKv();
+  const res = await pollJob(pollCtx(kv, 'no-such-id'));
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('Cache-Control'), 'no-store');
+  const body = await res.json() as any;
+  assert.equal(body.status, 'failed');
+  assert.equal(body.error_code, 'task_not_found');
+  kv.store.set('asr:bad1', 'not-json');
+  const res2 = await pollJob(pollCtx(kv, 'bad1'));
+  assert.equal(res2.status, 200);
+  assert.equal((await res2.json() as any).error_code, 'invalid_task_record');
+  kv.store.set('asr:bad2', JSON.stringify({ attempts: 1 }));
+  const res3 = await pollJob(pollCtx(kv, 'bad2'));
+  assert.equal((await res3.json() as any).status, 'failed');
+});
+
+test('poll: auth failure stays 401 without business status', async () => {
+  const kv = new MockKv();
+  const ctx = pollCtx(kv, 'x1');
+  ctx.request = new Request('https://example.com/x', { headers: { Authorization: 'Bearer wrong' } });
+  const res = await pollJob(ctx);
+  assert.equal(res.status, 401);
+  assert.equal((await res.json() as any).status, undefined);
+});
+
+test('poll: stale processing (>3h no progress) -> failed processing_timeout; backoff exempt', async () => {
+  _resetBudgetMemForTest(); _resetAsrPollCacheForTest();
+  const kv = new MockKv();
+  const old = new Date(Date.now() - 4 * 3600_000).toISOString();
+  kv.store.set('asr:stale1', JSON.stringify({ interaction_id: 'i1', slices: [{ start: 0, end: 300 }], created_at: old }));
+  const res = await pollJob(pollCtx(kv, 'stale1'));
+  const body = await res.json() as any;
+  assert.equal(body.status, 'failed');
+  assert.equal(body.error_code, 'processing_timeout');
+  kv.store.set('asr:stale2', JSON.stringify({ interaction_id: 'i1', slices: [{ start: 0, end: 300 }], created_at: old, next_retry_at: Date.now() + 600_000 }));
+  const res2 = await pollJob(pollCtx(kv, 'stale2'));
+  assert.equal((await res2.json() as any).status, 'processing');
+  assert.ok(Number(res2.headers.get('Retry-After')) > 0);
+  assert.equal(res2.headers.get('Cache-Control'), 'no-store');
+});
