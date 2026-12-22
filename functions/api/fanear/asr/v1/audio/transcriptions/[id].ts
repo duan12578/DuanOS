@@ -44,7 +44,21 @@ interface AsrJobRecord {
   audio_hash?: string;
   priority?: string;
   created_at?: string;
+  updated_at?: string;
+  terminal_failed?: boolean;
+  owner?: string;
 }
+
+// App 只认顶层 status 四值（queued/processing/completed/failed）：任务级终局
+// 一律 200 + status failed + error_code 枚举，404 无 status 会让 App 停在
+// 「对方拒绝」不自动重交（2026-12-22 截图实证）。鉴权 401/403 例外，
+// 不改 200、不带业务 status；跨用户统一 404 防枚举（本服务单密钥，owner
+// 字段预留，存在且不匹配时走 404）。
+export type AsrErrorCode =
+  | 'task_not_found' | 'invalid_task_record' | 'processing_timeout'
+  | 'upstream_failed' | 'empty_transcript' | 'missing_slice' | 'missing_file';
+const PROCESSING_TIMEOUT_MS = 3 * 3600_000; // 无进展 3h 转终局，App 重交新 task
+const NO_STORE = { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' };
 
 const ASR_KV_TTL_SECONDS = 86400;
 const MAX_ATTEMPTS = 3;
@@ -52,12 +66,11 @@ const MAX_SLICE_ATTEMPTS = 4;
 // 单任务失败总上限：防止上游持续拒绝时轮询无限重试烧 KV 写入配额
 const MAX_JOB_FAILURES = 12;
 
-function processingResponse(id: string, retryAfterSeconds?: number): Response {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (retryAfterSeconds && retryAfterSeconds > 0) headers['Retry-After'] = String(retryAfterSeconds);
+function processingResponse(id: string, retryAfterSeconds = 30): Response {
+  const retry = Math.max(5, Math.ceil(retryAfterSeconds));
   return new Response(
-    JSON.stringify({ id, status: 'processing', ...(retryAfterSeconds ? { retry_after_seconds: retryAfterSeconds } : {}) }),
-    { status: 200, headers },
+    JSON.stringify({ id, status: 'processing', retry_after_seconds: retry }),
+    { status: 200, headers: { ...NO_STORE, 'Retry-After': String(retry) } },
   );
 }
 
@@ -72,14 +85,14 @@ function completedResponse(id: string, text: string, duration: number): Response
       text,
       segments: text ? [{ id: 0, start: 0, end: duration, text }] : [],
     }),
-    { status: 200, headers: { 'Content-Type': 'application/json' } },
+    { status: 200, headers: NO_STORE },
   );
 }
 
-function failedResponse(id: string, message: string): Response {
+function failedResponse(id: string, message: string, errorCode: AsrErrorCode = 'upstream_failed'): Response {
   return new Response(
-    JSON.stringify({ id, status: 'failed', error: { message } }),
-    { status: 200, headers: { 'Content-Type': 'application/json' } },
+    JSON.stringify({ id, status: 'failed', error_code: errorCode, error: { message, code: errorCode } }),
+    { status: 200, headers: NO_STORE },
   );
 }
 
@@ -118,7 +131,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
   const kvKey = asrKvKey(id);
   const kvRaw = await env.DUANOS_KV.get(kvKey);
   if (!kvRaw) {
-    return openAiErrorResponse('Transcription job not found', 404, 'invalid_request_error');
+    // TTL 过期/从未存在：终局 failed，App 据此重交新 task_id，不再卡 404
+    return failedResponse(id, 'Transcription job not found or expired', 'task_not_found');
   }
 
   let job: AsrJobRecord;
@@ -127,7 +141,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     const interactionId =
       typeof parsed.interaction_id === 'string' ? parsed.interaction_id.trim() : '';
     if (!interactionId) {
-      return openAiErrorResponse('Transcription job not found', 404, 'invalid_request_error');
+      return failedResponse(id, 'Transcription job record invalid', 'invalid_task_record');
     }
     const rawAttempts = parsed.attempts;
     job = {
@@ -156,9 +170,19 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       audio_hash: typeof parsed.audio_hash === 'string' ? parsed.audio_hash : undefined,
       priority: typeof parsed.priority === 'string' ? parsed.priority : undefined,
       created_at: typeof parsed.created_at === 'string' ? parsed.created_at : undefined,
+      updated_at: typeof parsed.updated_at === 'string' ? parsed.updated_at : undefined,
+      terminal_failed: parsed.terminal_failed === true ? true : undefined,
+      owner: typeof parsed.owner === 'string' ? parsed.owner : undefined,
     };
+    // 跨用户统一 404（不带业务 status）防枚举；单密钥服务暂无 owner 写入
+    if (job.owner && job.owner !== 'owner') {
+      return openAiErrorResponse('Transcription job not found', 404, 'invalid_request_error');
+    }
+    if (job.terminal_failed) {
+      return failedResponse(id, job.last_error ?? 'Transcription failed', 'upstream_failed');
+    }
   } catch {
-    return openAiErrorResponse('Transcription job not found', 404, 'invalid_request_error');
+    return failedResponse(id, 'Transcription job record invalid', 'invalid_task_record');
   }
 
   const apiKey = env.GEMINI_API_KEY;
@@ -170,6 +194,15 @@ export async function onRequest(context: PagesContext): Promise<Response> {
   if (typeof job.completed_text === 'string' && job.completed_text.trim()) {
     const dur = job.slices?.[job.slices.length - 1]?.end ?? job.duration_seconds ?? 0;
     return completedResponse(id, job.completed_text, dur);
+  }
+  // processing 服务端超时转终局：卡上游 interaction 无进展超 3h（熔断/退避/
+  // awaiting_submit 预算排队不算，积压段排队数日是正常路径）
+  // 在超时判定前返回 processing）。终局后 App 重交新 task_id，失败任务
+  // 不参与哈希幂等复用（transcriptions.ts 去重侧同步排除）。
+  const lastProgress = Date.parse(job.updated_at ?? job.created_at ?? '');
+  const inBackoff = Boolean(job.next_retry_at && Date.now() < job.next_retry_at);
+  if (!breaker && !inBackoff && !job.awaiting_submit && Number.isFinite(lastProgress) && Date.now() - lastProgress > PROCESSING_TIMEOUT_MS) {
+    return failedResponse(id, 'Transcription processing timeout', 'processing_timeout');
   }
   // 失败退避期内只回 processing + Retry-After，不查上游不重提不写 KV。
   // 旧 next_retry_at 已过期则忽略不卡任务：直接走推进路径（预算 deny 时
@@ -185,7 +218,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
   }
 
   const saveJob = async (next: AsrJobRecord): Promise<void> => {
-    await budgetKvPut(env.DUANOS_KV, kvKey, JSON.stringify(next), {
+    await budgetKvPut(env.DUANOS_KV, kvKey, JSON.stringify({ ...next, updated_at: new Date().toISOString() }), {
       expirationTtl: ASR_KV_TTL_SECONDS,
     });
   };
@@ -256,7 +289,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     if (job.awaiting_submit && job.file_uri && Array.isArray(job.slices)) {
       const index = job.slice_index ?? 0;
       const current = job.slices[index];
-      if (!current) return failedResponse(id, job.last_error ?? 'missing slice');
+      if (!current) return failedResponse(id, job.last_error ?? 'missing slice', 'missing_slice');
       const submitted = await submitInteraction(
         sliceInteractionPayload(job.file_uri, job.mime_type || 'audio/mp4', current),
       );
@@ -307,7 +340,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
 
       if (!sliced) {
         if (!transcript.trim()) {
-          return failedResponse(id, 'empty transcript');
+          return failedResponse(id, 'empty transcript', 'empty_transcript');
         }
         // 旧版整段任务兼容
         let segments = groupWordsToSegments(words);
@@ -334,7 +367,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
             text: transcript,
             segments,
           }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
+          { status: 200, headers: NO_STORE },
         );
       }
 

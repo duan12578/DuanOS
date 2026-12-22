@@ -725,8 +725,10 @@ export async function onRequest(context: PagesContext): Promise<Response> {
           const done = typeof existing.completed_text === 'string' && existing.completed_text.trim();
           const fails = typeof existing.fail_count === 'number' ? existing.fail_count : 0;
           const ageMs = Date.now() - Date.parse(String(existing.created_at ?? ''));
-          // 已完成或 1 小时内未撞失败上限的任务复用；终局失败/过旧才允许新建
-          if (done || (fails <= 12 && ageMs < 3600_000)) {
+          // 已完成或 1 小时内未撞失败上限的任务复用；终局失败不参与幂等
+          // 复用（重交必须新建 task_id）、过旧才允许新建
+          const terminal = existing.terminal_failed === true || fails > 12;
+          if (done || (!terminal && ageMs < 3600_000)) {
             return new Response(
               JSON.stringify({ id: existingId, status: done ? 'completed' : 'processing' }),
               { status: 202, headers: { 'Content-Type': 'application/json' } },
