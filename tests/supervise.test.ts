@@ -113,7 +113,7 @@ describe('onRequest', () => {
     assert.equal(capturedKey, FAKE_GEMINI_KEY);
     const json = (await res.json()) as { ok: boolean; model: string; review: string };
     assert.equal(json.ok, true);
-    assert.equal(json.model, 'gemini-3.8-flash');
+    assert.equal(json.model, 'gemini-3.5-flash-lite');
     assert.equal(json.review, 'VERDICT: PASS\n一切正常');
   });
 
