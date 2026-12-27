@@ -6,7 +6,7 @@ import type { PagesContext } from '../_lib/types.ts';
 const ALLOWED_MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash-lite'] as const;
 type AllowedModel = (typeof ALLOWED_MODELS)[number];
 
-const DEFAULT_MODEL: AllowedModel = 'gemini-3.8-flash';
+const DEFAULT_MODEL: AllowedModel = 'gemini-3.5-flash-lite'; // 3.8-flash free tier returned 503/timeout on 2026-12-28 live test; lite replied in ~3s
 const MAX_INPUT_LENGTH = 80_000;
 const RETRY_DELAYS_MS = [1000, 2000] as const;
 const INTERACTIONS_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions';
