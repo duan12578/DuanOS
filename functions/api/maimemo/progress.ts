@@ -18,6 +18,25 @@ export async function verifyDot(request: Request, key: JsonWebKey = dotPublicKey
   } catch { return false; }
 }
 
+function record(value: unknown): Record<string,unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string,unknown> : undefined;
+}
+
+function kind(value: unknown) {
+  if (value === undefined) return 'missing';
+  if (value === null) return 'null';
+  if (Array.isArray(value)) return 'array';
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value >= 0 ? 'uint' : 'invalid_number';
+  return typeof value;
+}
+
+// Only fixed keys and type labels may leave the bridge on a schema failure.
+function progressShape(value: unknown) {
+  const p = record(value);
+  return {type:kind(value),finished:kind(p?.finished),total:kind(p?.total),study_time:kind(p?.study_time)};
+}
+
 export async function readProgress(token: string, fetcher: typeof fetch = fetch): Promise<Response> {
   if (!token || /[^\x21-\x7e]/.test(token)) return json({ok:false,error:'NOT_CONFIGURED'},503);
   try {
@@ -26,10 +45,21 @@ export async function readProgress(token: string, fetcher: typeof fetch = fetch)
       body:'{}', redirect:'manual', signal:AbortSignal.timeout(12_000),
     });
     if (!upstream.ok) return json({ok:false,error:'UPSTREAM_ERROR',upstream_status:upstream.status},502);
-    const body = await upstream.json() as {progress?:{finished?:unknown,total?:unknown,study_time?:unknown}};
-    const progress = body?.progress;
-    if (!progress || ![progress.finished,progress.total,progress.study_time].every(v=>typeof v==='number' && Number.isSafeInteger(v) && v>=0)) {
-      return json({ok:false,error:'INVALID_UPSTREAM_RESPONSE'},502);
+    const raw: unknown = await upstream.json();
+    const body = record(raw);
+    const progress = record(body?.progress);
+    const errors = body?.errors;
+    const failed = body?.success === false || (Array.isArray(errors) && errors.length > 0)
+      || !!body?.error;
+    if (failed || (body?.success !== undefined && body.success !== true)
+        || !progress || ![progress.finished,progress.total,progress.study_time].every(v=>kind(v)==='uint')) {
+      return json({ok:false,error:failed?'UPSTREAM_BUSINESS_ERROR':'INVALID_UPSTREAM_RESPONSE',
+        shape:{
+          root:kind(raw),success:kind(body?.success),errors:kind(errors),error:kind(body?.error),
+          progress:progressShape(body?.progress),
+          data:kind(body?.data),data_progress:progressShape(record(body?.data)?.progress),
+          result:kind(body?.result),result_progress:progressShape(record(body?.result)?.progress),
+        }},502);
     }
     return json({ok:true,source:'maimemo',checked_at:new Date().toISOString(),progress:{
       finished:progress.finished,total:progress.total,study_time:progress.study_time,
