@@ -46,6 +46,7 @@ export interface Env {
   FANEAR_WEBHOOK_SECRET?: string;
   GEMINI_API_KEY?: string;
   GEMINI_SUPERVISOR_API_KEY?: string;
+  MAIMEMO_API_TOKEN?: string;
 }
 
 export interface StoredSession { createdAt: number; expiresAt: number; }
