@@ -1,21 +1,11 @@
 import type { PagesContext } from '../../_lib/types.ts';
-import { json, utf8 } from '../../_lib/security.ts';
-import { dotPublicKey } from '../../_lib/maimemo-dot-public.ts';
+import { json } from '../../_lib/security.ts';
+import { verifySignedGet } from '../../_lib/dot-signature.ts';
 
 const UPSTREAM = 'https://open.maimemo.com/open/api/v1/memo/study/get_study_progress';
 const PATH = '/api/maimemo/progress';
-const MAX_SKEW_MS = 60_000;
-
-export async function verifyDot(request: Request, key: JsonWebKey = dotPublicKey, now = Date.now()): Promise<boolean> {
-  const timestamp = request.headers.get('X-Dot-Timestamp') ?? '';
-  const signature = request.headers.get('X-Dot-Signature') ?? '';
-  if (!/^\d{13}$/.test(timestamp) || Math.abs(now - Number(timestamp)) > MAX_SKEW_MS ||
-      !/^[A-Za-z0-9_-]{86}$/.test(signature)) return false;
-  try {
-    const raw = Uint8Array.from(atob(signature.replace(/-/g, '+').replace(/_/g, '/') + '=='), c => c.charCodeAt(0));
-    const publicKey = await crypto.subtle.importKey('jwk', key, {name:'ECDSA', namedCurve:'P-256'}, false, ['verify']);
-    return await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'}, publicKey, raw, utf8.encode('duanos-maimemo-v1\nGET\n' + PATH + '\n' + timestamp));
-  } catch { return false; }
+export function verifyDot(request: Request, key?: JsonWebKey, now?: number) {
+  return verifySignedGet(request, 'duanos-maimemo-v1', PATH, key, now);
 }
 
 function record(value: unknown): Record<string,unknown> | undefined {
