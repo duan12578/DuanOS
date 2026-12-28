@@ -47,6 +47,7 @@ export interface Env {
   GEMINI_API_KEY?: string;
   GEMINI_SUPERVISOR_API_KEY?: string;
   MAIMEMO_API_TOKEN?: string;
+  WEREAD_API_KEY?: string;
 }
 
 export interface StoredSession { createdAt: number; expiresAt: number; }
