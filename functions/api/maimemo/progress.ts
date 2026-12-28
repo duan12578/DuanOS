@@ -23,7 +23,7 @@ export async function readProgress(token: string, fetcher: typeof fetch = fetch)
   try {
     const upstream = await fetcher(UPSTREAM, {
       method:'POST', headers:{'Authorization':'Bearer ' + token,'Accept':'application/json','Content-Type':'application/json'},
-      body:'{}', redirect:'error', signal:AbortSignal.timeout(12_000),
+      body:'{}', redirect:'manual', signal:AbortSignal.timeout(12_000),
     });
     if (!upstream.ok) return json({ok:false,error:'UPSTREAM_ERROR',upstream_status:upstream.status},502);
     const body = await upstream.json() as {progress?:{finished?:unknown,total?:unknown,study_time?:unknown}};

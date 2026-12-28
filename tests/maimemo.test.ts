@@ -26,7 +26,7 @@ describe('read-only Maimemo bridge',()=>{
     const mock:typeof fetch=async(input,init)=>{
       assert.equal(input,'https://open.maimemo.com/open/api/v1/memo/study/get_study_progress');
       assert.equal(init?.method,'POST');
-      assert.equal(init?.redirect,'error');
+      assert.equal(new Request(input,init).redirect,'manual');
       assert.equal(new Headers(init?.headers).get('Authorization'),'Bearer '+fakeToken);
       return new Response(JSON.stringify({progress:{finished:40,total:40,study_time:90000,extra:'private'},token:fakeToken}));
     };
@@ -40,6 +40,9 @@ describe('read-only Maimemo bridge',()=>{
   it('fails closed on missing token, malformed response, upstream failure, and exception',async()=>{
     assert.equal((await readProgress('')).status,503);
     assert.equal((await readProgress('token',async()=>new Response('{}'))).status,502);
+    const redirect=await readProgress('token',async()=>Response.redirect('https://example.org/',307));
+    assert.equal(redirect.status,502);
+    assert.deepEqual(await redirect.json(),{ok:false,error:'UPSTREAM_ERROR',upstream_status:307});
     const response=await readProgress('token',async()=>new Response('token',{status:401}));
     assert.equal(response.status,502);
     assert.deepEqual(await response.json(),{ok:false,error:'UPSTREAM_ERROR',upstream_status:401});
