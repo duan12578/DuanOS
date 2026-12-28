@@ -37,6 +37,38 @@ describe('read-only Maimemo bridge',()=>{
     assert.deepEqual(data.progress,{finished:40,total:40,study_time:90000});
     assert.ok(!JSON.stringify(data).includes(fakeToken));
   });
+  it('accepts documented, wrapped and matching duplicate progress without leaking extras',async()=>{
+    const progress={finished:0,total:20,study_time:1250};
+    const wrapped={success:true,errors:[],data:{progress:{...progress,extra:'secret'}}};
+    for(const payload of [{progress},wrapped,{...wrapped,progress}]){
+      const res=await readProgress('secret',async()=>Response.json(payload));
+      assert.equal(res.status,200);
+      const data=await res.json() as any;
+      assert.deepEqual(data.progress,progress);
+      assert.ok(!JSON.stringify(data).includes('secret'));
+    }
+  });
+  it('rejects conflicting copies, invalid counts and unconfirmed envelopes',async()=>{
+    const progress={finished:1,total:2,study_time:3};
+    const wrapped={success:true,errors:[],data:{progress}};
+    const invalid:unknown[]=[{result:{progress}},{...wrapped,progress:null},
+      {...wrapped,progress,data:{progress:null}},{...wrapped,success:false},
+      {...wrapped,success:undefined},{...wrapped,errors:undefined},{...wrapped,errors:{}},
+      {...wrapped,errors:[{code:'secret'}]},{...wrapped,error:'secret'}];
+    for(const key of Object.keys(progress)){
+      invalid.push({...wrapped,progress:{...progress,[key]:42}});
+      for(const v of [undefined,null,-1,1.5,2**53,'1',false]){
+        invalid.push({...wrapped,data:{progress:{...progress,[key]:v}}});
+      }
+    }
+    for(const payload of invalid){
+      const res=await readProgress('secret',async()=>Response.json(payload));
+      assert.equal(res.status,502);
+      const data=await res.json() as any;
+      assert.ok(!('progress' in data));
+      assert.ok(!JSON.stringify(data).includes('secret'));
+    }
+  });
   it('reports only allowlisted shape labels without inferring missing counts',async()=>{
     const payload={progress:{finished:0,total:null,private:'secret'},
       data:{progress:{finished:'secret',total:2,study_time:-1}},secret:'secret'};

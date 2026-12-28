@@ -47,12 +47,20 @@ export async function readProgress(token: string, fetcher: typeof fetch = fetch)
     if (!upstream.ok) return json({ok:false,error:'UPSTREAM_ERROR',upstream_status:upstream.status},502);
     const raw: unknown = await upstream.json();
     const body = record(raw);
-    const progress = record(body?.progress);
+    const nested = record(body?.data)?.progress;
+    const wrapped = nested !== undefined;
+    const direct = record(body?.progress);
+    const progress = wrapped ? record(nested) : direct;
+    const fields = ['finished','total','study_time'];
+    const conflict = wrapped && body?.progress !== undefined
+      && fields.some(key=>direct?.[key] !== progress?.[key]);
     const errors = body?.errors;
     const failed = body?.success === false || (Array.isArray(errors) && errors.length > 0)
       || !!body?.error;
     if (failed || (body?.success !== undefined && body.success !== true)
-        || !progress || ![progress.finished,progress.total,progress.study_time].every(v=>kind(v)==='uint')) {
+        || (errors !== undefined && !Array.isArray(errors))
+        || (wrapped && (body?.success !== true || !Array.isArray(errors) || body.error !== undefined))
+        || conflict || !progress || !fields.every(key=>kind(progress[key])==='uint')) {
       return json({ok:false,error:failed?'UPSTREAM_BUSINESS_ERROR':'INVALID_UPSTREAM_RESPONSE',
         shape:{
           root:kind(raw),success:kind(body?.success),errors:kind(errors),error:kind(body?.error),
