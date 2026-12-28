@@ -41,8 +41,13 @@ function more(v:unknown){ requireValid(v===0 || v===1); return v===1; }
 function project(p:NonNullable<ReturnType<typeof params>>,d:Record<string,unknown>){
   switch(p.api_name){
     case '/shelf/sync': {
-      const books=list(d.books).length, albums=list(d.albums).length;
-      return {books,albums,total:books+albums};
+      const rows=list(d.books), books=rows.length, albums=list(d.albums).length;
+      const mp=d.mp!=null && Object.keys(obj(d.mp)).length>0 ? 1 : 0;
+      const sample=rows.slice(0,5).map(item=>{
+        const book=obj(item);
+        return {bookId:id(book.bookId),title:str(book.title,512)};
+      });
+      return {books,albums,mp,total:books+albums+mp,sample};
     }
     case '/readdata/detail':
       return {mode:'weekly',totalSeconds:uint(d.totalReadTime),
@@ -79,7 +84,7 @@ export async function handle({request,env}:PagesContext,fetcher:typeof fetch=fet
   if(url.pathname!==path || !p) return json({ok:false,error:'INVALID_REQUEST'},400);
   if(!await verifySignedGet(request,'duanos-weread-v1',path+url.search,key))
     return json({ok:false,error:'UNAUTHORIZED'},401);
-  const token=env.WEREAD_API_KEY;
+  const token=env.WEREAD_API_KEY?.trim();
   if(!token || !/^wrk-[!-~]+$/.test(token)) return json({ok:false,error:'NOT_CONFIGURED'},503);
   try {
     const response=await fetcher(gateway,{method:'POST',redirect:'manual',signal:AbortSignal.timeout(12000),
