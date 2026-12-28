@@ -37,6 +37,30 @@ describe('read-only Maimemo bridge',()=>{
     assert.deepEqual(data.progress,{finished:40,total:40,study_time:90000});
     assert.ok(!JSON.stringify(data).includes(fakeToken));
   });
+  it('reports only allowlisted shape labels without inferring missing counts',async()=>{
+    const payload={progress:{finished:0,total:null,private:'secret'},
+      data:{progress:{finished:'secret',total:2,study_time:-1}},secret:'secret'};
+    const res=await readProgress('secret',async()=>Response.json(payload));
+    assert.equal(res.status,502);
+    assert.equal(res.headers.get('Cache-Control'),'no-store');
+    const data=await res.json() as any;
+    assert.equal(data.error,'INVALID_UPSTREAM_RESPONSE');
+    assert.deepEqual(data.shape.progress,{type:'object',finished:'uint',total:'null',study_time:'missing'});
+    assert.deepEqual(data.shape.data_progress,{type:'object',finished:'string',total:'uint',study_time:'invalid_number'});
+    assert.ok(!JSON.stringify(data).includes('secret'));
+    assert.ok(!('progress' in data));
+  });
+  it('rejects HTTP 200 business failures even with valid progress',async()=>{
+    const progress={finished:0,total:0,study_time:0};
+    for(const failure of [{success:false},{errors:[{code:'secret'}]},{error:'secret'}]){
+      const res=await readProgress('secret',async()=>Response.json({...failure,progress}));
+      const data=await res.json() as any;
+      assert.equal(res.status,502);
+      assert.equal(data.error,'UPSTREAM_BUSINESS_ERROR');
+      assert.ok(!JSON.stringify(data).includes('secret'));
+    }
+    assert.equal((await readProgress('secret',async()=>Response.json({success:true,progress}))).status,200);
+  });
   it('fails closed on missing token, malformed response, upstream failure, and exception',async()=>{
     assert.equal((await readProgress('')).status,503);
     assert.equal((await readProgress('token',async()=>new Response('{}'))).status,502);
