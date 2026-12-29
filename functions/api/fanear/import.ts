@@ -1,5 +1,5 @@
     // --- 【2】functions/api/fanear/import.ts ---
-    import { json, sameOrigin, sessionFor } from '../../_lib/security.ts';
+    import { json, sameOriginRead, sessionFor } from '../../_lib/security.ts';
     import type { Env, PagesContext } from '../../_lib/types.ts';
     import { dedupKey, isSupportedMime, parseTranscribeResponse } from './transcribe.ts';
     import { commitRecording } from './transcribe-commit.ts';
@@ -68,7 +68,7 @@
     async function authenticate(
       context: PagesContext,
     ): Promise<{ ok: true } | { ok: false; response: Response }> {
-      if (!sameOrigin(context.request)) {
+      if (!sameOriginRead(context.request)) {
         return {
           ok: false,
           response: json({ ok: false, error: 'ORIGIN_REJECTED' }, 403),
