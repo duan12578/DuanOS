@@ -188,3 +188,25 @@ test('ledgerRowMatches requires all nine fields to agree', () => {
   assert.equal(ledgerRowMatches(entry, ['2026-09-13', '收入', '', '25', '微信零钱', '微信支付午饭25元', '', '', '2026-09-13 08:00:00'] as unknown as LedgerRow), false);
   assert.equal(ledgerRowMatches(entry, ['2026-09-13', '支出', '', '25', '微信零钱', '微信支付午饭25元', '', '', '2026-09-13 08:00:01'] as unknown as LedgerRow), false);
 });
+
+test('ledger collisions survive either order, partial pulls and replay', () => {
+  const a: LedgerRow = ['2026-09-13', '支出', '', '6', '工资卡', '甲', '', '', '2026-09-13 08:00:00'];
+  const b: LedgerRow = [...a];
+  b[5] = '乙';
+  const first = mergeLedgerRows([], [a]).next;
+  for (const rows of [[a, b], [b, a]]) {
+    for (const seed of [[], first]) {
+      const result = mergeLedgerRows(seed, rows);
+      assert.deepEqual(result.next.map(e => e.text).sort(), ['乙', '甲']);
+      assert.equal(result.updated, 0);
+      if (seed.length) assert.equal(result.next[0].id, first[0].id);
+      assert.deepEqual(mergeLedgerRows(result.next, [b, a]).next, result.next);
+      const edited: LedgerRow = [...a];
+      edited[5] = '丙';
+      assert.equal(mergeLedgerRows(result.next, [edited]).imported, 1);
+    }
+  }
+  const income: LedgerRow = [...a];
+  income[1] = '收入';
+  assert.equal(mergeLedgerRows(first, [income]).imported, 1);
+});
