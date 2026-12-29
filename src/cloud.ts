@@ -3,7 +3,7 @@ import { safeSyncErrorCode } from './sync-errors.ts';
 
 export type CloudStatus = { ok: boolean; authenticated: boolean };
 export type ReviewStatusItem = { state: string; notionPageUrl: string; error: string };
-export type LedgerRow = [string, string, string, string, string, string, string, string, string];
+export type LedgerRow = { sourceId?: string } & [string, string, string, string, string, string, string, string, string];
 
 export async function loginOwner(password: string): Promise<void> {
   const response = await fetch('/api/auth/login', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify({ password }) });
@@ -115,6 +115,15 @@ export async function fetchLedgerRows(since?: string): Promise<LedgerRow[]> {
     if (!Array.isArray(row) || row.length !== 9 || !row.every(cell => typeof cell === 'string')) {
       throw new Error('CLOUD_RESPONSE_ERROR');
     }
+  }
+  const ids = result.ids;
+  if (Array.isArray(ids) && ids.length === rows.length) {
+    rows.forEach((row, i) => {
+      const id = ids[i];
+      if (typeof id === 'string' && /^[A-Za-z0-9_-]{8,128}$/.test(id)) {
+        Object.defineProperty(row, 'sourceId', { value: id });
+      }
+    });
   }
   return rows as LedgerRow[];
 }

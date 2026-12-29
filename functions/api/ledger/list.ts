@@ -26,8 +26,8 @@ export const onRequestGet: PagesHandler = async ({ request, env }) => {
   try { since = parseSince(request.url); }
   catch { return json({ ok: false, error: 'INVALID_PAYLOAD' }, 400); }
   try {
-    const { rows } = await callBridge(env, 'ledger.list', { since });
-    return json({ ok: true, rows });
+    const { rows, ids } = await callBridge(env, 'ledger.list', { since });
+    return json({ ok: true, rows, ids });
   } catch (failure) {
     return json({ ok: false, error: bridgeFailureCode(failure) }, 502);
   }
