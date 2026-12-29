@@ -30,6 +30,9 @@ export function ledgerRowMatches(entry: Entry, row: LedgerRow): boolean {
 
 function ledgerLooseMatches(entry: Entry, parsed: Entry): boolean {
   if (entry.kind !== 'ledger' || parsed.kind !== 'ledger') return false;
+  if (entry.direction !== parsed.direction) return false;
+  if (entry.direction === 'transfer' &&
+      normalizeAccount(entry.counterpartyAccount ?? '') !== normalizeAccount(parsed.counterpartyAccount ?? '')) return false;
   if (entry.date !== parsed.date) return false;
   if (entry.amountCents !== parsed.amountCents) return false;
   if (normalizeAccount(entry.account ?? '') !== normalizeAccount(parsed.account ?? '')) return false;
@@ -45,20 +48,25 @@ export function mergeLedgerRows(entries: Entry[], rows: LedgerRow[], makeId: () 
   const seen = new Set<string>();
   const uniqueRows: LedgerRow[] = [];
   for (const row of rows) {
-    const key = row.map(cell => cell.trim()).join('｜');
+    const key = JSON.stringify(row.map(cell => cell.trim()));
     if (seen.has(key)) continue;
     seen.add(key);
     uniqueRows.push(row);
   }
   const next = [...entries];
-  for (const row of uniqueRows) {
+  const incoming = uniqueRows.flatMap(row => {
     const parsed = ledgerEntryFromRow(row, makeId());
-    if (!parsed) { skipped++; continue; }
-    // Exact 9-field match: already have it.
-    if (next.some(entry => ledgerRowMatches(entry, row))) continue;
-    // Loose match (recordedAt + amount + account + date): same entry, sheet wins.
-    const looseIdx = next.findIndex(entry => entry.kind === 'ledger' && entry.syncState === 'synced' && ledgerLooseMatches(entry, parsed));
-    if (looseIdx >= 0) {
+    if (!parsed) { skipped++; return []; }
+    return [{ row, parsed }];
+  });
+  for (const { row, parsed } of incoming) {
+    // Match against the original snapshot, never a row imported in this pull.
+    if (entries.some(entry => ledgerRowMatches(entry, row))) continue;
+    const looseIdx = entries.findIndex(entry => ledgerLooseMatches(entry, parsed));
+    // Only a one-to-one match can safely use the legacy sheet text correction.
+    if (looseIdx >= 0 && entries[looseIdx].syncState === 'synced' &&
+        !entries.some((entry, index) => index !== looseIdx && ledgerLooseMatches(entry, parsed)) &&
+        !incoming.some(other => other.parsed !== parsed && ledgerLooseMatches(other.parsed, parsed))) {
       next[looseIdx] = { ...next[looseIdx], text: parsed.text, date: parsed.date, amountCents: parsed.amountCents, account: parsed.account, counterpartyAccount: parsed.counterpartyAccount, direction: parsed.direction };
       updated++;
       continue;
