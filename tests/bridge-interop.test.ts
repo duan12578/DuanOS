@@ -282,3 +282,41 @@ test('ledger.list returns sheet rows, skipping the header and empty rows, format
   assert.equal(filtered.ok, true);
   assert.equal(filtered.rows?.length, 2);
 });
+
+for (const stage of ['sheet_written', 'complete']) {
+  test('lost property write after ' + stage + ' never repeats the effect', async t => {
+    const remote = script();
+    const append = await request();
+    const mail = await request(transfer, 'ledger.receipt');
+    if (stage === 'complete') assert.equal(remote.post(append).ok, true);
+    const original = remote.properties.set.bind(remote.properties);
+    let injected = false;
+    t.mock.method(remote.properties, 'set', (key: string, value: string) => {
+      if (!injected && value === stage) {
+        injected = true;
+        throw new Error('simulated property write loss');
+      }
+      return original(key, value);
+    });
+    const op = stage === 'complete' ? mail : append;
+    const first = remote.post(op);
+    assert.equal(injected, true);
+    assert.equal(first.ok, false);
+    const retry = remote.post(op);
+    assert.equal(remote.rows.length, 1);
+    assert.equal(remote.mails.length, stage === 'complete' ? 1 : 0);
+    if (stage === 'complete') assert.equal(retry.ok, false);
+    else assert.deepEqual(retry, { ok: true, duplicate: true });
+  });
+}
+
+test('unresolved append or mail intent never reports a successful side effect', async () => {
+  const key = 'ledger:' + transfer.id;
+  const remote = script();
+  remote.properties.set(key, 'appending:1');
+  assert.equal(remote.post(await request()).ok, false);
+  assert.equal(remote.rows.length, 0);
+  remote.properties.set(key, 'sending');
+  assert.equal(remote.post(await request(transfer, 'ledger.receipt')).ok, false);
+  assert.equal(remote.mails.length, 0);
+});
