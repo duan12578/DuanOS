@@ -24,7 +24,8 @@ export function ledgerRowMatches(entry: Entry, row: LedgerRow): boolean {
   if (entry.direction === 'transfer') {
     if (normalizeAccount(entry.counterpartyAccount ?? '') !== normalizeAccount(row[7])) return false;
   } else if (row[7].trim() !== '') return false;
-  if (beijingDateTime(entry.createdAt) !== row[8].trim()) return false;
+  const parsed = ledgerEntryFromRow(row, entry.id);
+  if (!parsed || beijingDateTime(entry.createdAt) !== beijingDateTime(parsed.createdAt)) return false;
   return true;
 }
 
@@ -55,16 +56,26 @@ export function mergeLedgerRows(entries: Entry[], rows: LedgerRow[], makeId: () 
   }
   const next = [...entries];
   const incoming = uniqueRows.flatMap(row => {
-    const parsed = ledgerEntryFromRow(row, makeId());
+    const parsed = ledgerEntryFromRow(row, row.sourceId ?? makeId());
     if (!parsed) { skipped++; return []; }
     return [{ row, parsed }];
   });
   for (const { row, parsed } of incoming) {
     // Match against the original snapshot, never a row imported in this pull.
-    if (entries.some(entry => ledgerRowMatches(entry, row))) continue;
+    const exact = entries.findIndex(entry => ledgerRowMatches(entry, row));
+    if (exact >= 0) {
+      if (row.sourceId && entries[exact].syncState === 'synced' &&
+          !next.some(entry => entry.id === row.sourceId) &&
+          !entries.some((e, i) => i !== exact && ledgerRowMatches(e, row))) {
+        next[exact] = { ...next[exact], id: row.sourceId };
+        updated++;
+      }
+      continue;
+    }
+    if (row.sourceId && next.some(entry => entry.id === row.sourceId)) { skipped++; continue; }
     const looseIdx = entries.findIndex(entry => ledgerLooseMatches(entry, parsed));
     // Only a one-to-one match can safely use the legacy sheet text correction.
-    if (looseIdx >= 0 && entries[looseIdx].syncState === 'synced' &&
+    if (!row.sourceId && looseIdx >= 0 && entries[looseIdx].syncState === 'synced' &&
         !entries.some((entry, index) => index !== looseIdx && ledgerLooseMatches(entry, parsed)) &&
         !incoming.some(other => other.parsed !== parsed && ledgerLooseMatches(other.parsed, parsed))) {
       next[looseIdx] = { ...next[looseIdx], text: parsed.text, date: parsed.date, amountCents: parsed.amountCents, account: parsed.account, counterpartyAccount: parsed.counterpartyAccount, direction: parsed.direction };
