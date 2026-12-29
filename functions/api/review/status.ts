@@ -1,5 +1,5 @@
 import { bridgeFailureCode, callBridge } from '../../_lib/bridge.ts';
-import { json, sameOrigin, sessionFor } from '../../_lib/security.ts';
+import { json, sameOriginRead, sessionFor } from '../../_lib/security.ts';
 import type { PagesHandler } from '../../_lib/types.ts';
 
 function parseStatusIds(requestUrl: string): string[] {
@@ -16,7 +16,7 @@ function parseStatusIds(requestUrl: string): string[] {
 }
 
 export const onRequestGet: PagesHandler = async ({ request, env }) => {
-  if (!sameOrigin(request)) return json({ ok: false, error: 'ORIGIN_REJECTED' }, 403);
+  if (!sameOriginRead(request)) return json({ ok: false, error: 'ORIGIN_REJECTED' }, 403);
   let session;
   try { session = await sessionFor(request, env); }
   catch { return json({ ok: false, error: 'LEDGER_SESSION_ERROR' }, 503); }

@@ -31,3 +31,18 @@ export async function sessionFor(request: Request, env: Env): Promise<{ id: stri
   } catch { return null; }
 }
 export const sessionSeconds = SESSION_SECONDS;
+
+// Only GET handlers may use browser provenance when Origin is omitted.
+// An explicit Origin always has to match, including on write requests.
+export function sameOriginRead(request: Request): boolean {
+  if (request.method !== 'GET' || request.headers.has('Origin')) return sameOrigin(request);
+  const site = request.headers.get('Sec-Fetch-Site');
+  if (site !== null && site !== 'same-origin') return false;
+  const referer = request.headers.get('Referer');
+  if (referer === null) return site === 'same-origin';
+  try {
+    return new URL(referer).origin === new URL(request.url).origin;
+  } catch {
+    return false;
+  }
+}
