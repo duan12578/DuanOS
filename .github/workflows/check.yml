@@ -3,10 +3,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 permissions:
   contents: read
 concurrency:
-  group: duanos-check-${{ github.workflow }}-${{ github.ref }}
+  group: duanos-check-${{ github.event_name }}-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   check:
