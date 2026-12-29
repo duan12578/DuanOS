@@ -1,4 +1,5 @@
     // --- 【2】functions/api/fanear/import.ts ---
+    import { coordinator, reserve, rpc } from '../../_lib/recordings.ts';
     import { json, sameOriginRead, sessionFor } from '../../_lib/security.ts';
     import type { Env, PagesContext } from '../../_lib/types.ts';
     import { dedupKey, isSupportedMime, parseTranscribeResponse } from './transcribe.ts';
@@ -323,6 +324,9 @@
     
         let interactRes: Response | null = null;
         for (let attempt = 0; attempt <= RATE_LIMIT_BACKOFFS_MS.length; attempt++) {
+          if (coordinator(env) && !(await reserve(env, 'new')).allowed) {
+            return json({ ok: false, error: 'BUDGET_WAIT' }, 429);
+          }
           interactRes = await fetch(
             'https://generativelanguage.googleapis.com/v1beta/interactions',
             {
@@ -407,6 +411,15 @@
           expirationTtl: IMPORT_KV_TTL_SECONDS,
         });
     
+        const ns = coordinator(env);
+        if (ns) {
+          try {
+            await rpc(ns, 'import:' + importId, 'schedule', { id: importId });
+          } catch {
+            // The POST already succeeded. Return its ID so GET can repair scheduling.
+            return json({ ok: true, import_id: importId, status: 'processing', background: false }, 200);
+          }
+        }
         return json({ ok: true, import_id: importId, status: 'processing' }, 200);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -437,6 +450,10 @@
         );
       }
     
+      return advanceImport(env, importId, true);
+    }
+
+    export async function advanceImport(env: Env, importId: string, fromBrowser = false): Promise<Response> {
       const raw = await env.DUANOS_KV.get(importKvKey(importId));
       if (!raw) {
         return json({ ok: false, error: 'NOT_FOUND' }, 404);
@@ -489,11 +506,17 @@
         );
       }
     
+      const ns = coordinator(env);
+      if (fromBrowser && ns) {
+        const stage = await rpc<string>(ns, 'import:' + importId, 'schedule', { id: importId });
+        if (stage === 'timeout') return json({ ok: false, error: 'BACKGROUND_TIMEOUT' }, 504);
+        return json({ ok: true, status: 'processing' }, 200);
+      }
       const apiKey = env.GEMINI_API_KEY;
       if (!apiKey || apiKey.length < 10) {
         return json({ ok: false, error: 'NOT_CONFIGURED' }, 503);
       }
-    
+
       let pollRes: Response;
       try {
         pollRes = await fetch(
