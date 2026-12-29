@@ -1,6 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
+import { mergeLedgerRows } from '../src/sync.ts';
+import { fetchLedgerRows, ledgerPayload } from '../src/cloud.ts';
+import { onRequestGet as listLedger } from '../functions/api/ledger/list.ts';
+import { createHash, createHmac } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 import { canonicalLedger, canonicalMessage, signBridge } from '../functions/_lib/bridge.ts';
@@ -24,6 +27,8 @@ function script(overrides: { properties?: Record<string, string>; missingSheet?:
     ContentService: { MimeType: { JSON: 'json' }, createTextOutput(text: string) { return { text, setMimeType() { return this; } }; } },
     PropertiesService: { getScriptProperties() { if (overrides.failure !== undefined) throw overrides.failure; return { getProperty(key: string) { return properties.get(key) ?? null; }, setProperty(key: string, value: string) { properties.set(key, value); } }; } },
     Utilities: {
+      DigestAlgorithm: { SHA_256: 'sha256' }, Charset: { UTF_8: 'utf8' },
+      computeDigest(_algorithm: string, data: string) { return [...createHash('sha256').update(data).digest()]; },
       newBlob(data: string | number[]) {
         const bytes = typeof data === 'string' ? [...Buffer.from(data, 'utf8')] : [...data];
         return { getBytes() { return bytes; } };
@@ -319,4 +324,42 @@ test('unresolved append or mail intent never reports a successful side effect', 
   remote.properties.set(key, 'sending');
   assert.equal(remote.post(await request(transfer, 'ledger.receipt')).ok, false);
   assert.equal(remote.mails.length, 0);
+});
+
+test('second device obtains original ID only for a uniquely indexed row through the list endpoint', async t => {
+  const remote = script();
+  remote.rows.push(['header']);
+  assert.equal(remote.post(await request(transfer, 'ledger.append')).ok, true);
+  const origin = 'https://mock.example';
+  const env: Env = {
+    DUANOS_KV: {
+      get: async () => JSON.stringify({ expiresAt: Date.now() + 60000 }),
+      put: async () => {}, delete: async () => { throw new Error('unexpected delete'); },
+    },
+    APPS_SCRIPT_SHARED_SECRET: secret,
+    APPS_SCRIPT_WEB_APP_URL: 'https://script.google.com/macros/s/mock-only/exec',
+    DUANOS_OWNER_PASSWORD_HASH: '',
+  };
+  t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL, init?: RequestInit) => {
+    if (String(url).startsWith('/api/ledger/list')) {
+      return listLedger({ env, request: new Request(origin + String(url), {
+        headers: { origin, cookie: '__Host-duanos_session=' + 'x'.repeat(48) },
+      }) });
+    }
+    const body = JSON.parse(String(init?.body));
+    assert.equal(body.action, 'ledger.list');
+    return Response.json(remote.post(body));
+  });
+  const rows = await fetchLedgerRows('2026-01-01');
+  const imported = mergeLedgerRows([], rows, () => 'local-random').next;
+  assert.equal(imported.length, 1);
+  const payload = ledgerPayload(imported[0]);
+  assert.equal(payload.id, transfer.id);
+  assert.equal(remote.properties.get('ledger:' + payload.id), 'sheet_written');
+  const legacy = [{ ...imported[0], id: 'local-random' }];
+  assert.equal(mergeLedgerRows(legacy, rows).next[0].id, transfer.id);
+  remote.rows.push([...remote.rows[1]]);
+  const ambiguous = await fetchLedgerRows('2026-01-01');
+  assert.equal(ambiguous.length, 2);
+  assert.ok(ambiguous.every(r => !r.sourceId));
 });
