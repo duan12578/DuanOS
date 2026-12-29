@@ -1,6 +1,7 @@
 import type { Env, PagesContext } from '../../../../../_lib/types.ts';
 import { isSupportedMime, parseTranscribeResponse, type WordItem } from '../../../transcribe.ts';
-import { budgetKvPut, checkBudget, recordSubmission } from './budget.ts';
+import { acquire, coordinator, reserve } from '../../../../../_lib/recordings.ts';
+import { budgetKvPut } from './budget.ts';
 
 export interface AsrSegment {
   id: number;
@@ -741,6 +742,9 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     }
   }
 
+  const lease = audioHash ? await acquire(env, 'upload:' + audioHash) : undefined;
+  if (lease === null) return openAiErrorResponse('Upload in progress, retry later', 503, 'server_error');
+  let created = false;
   try {
     const startRes = await fetch(
       'https://generativelanguage.googleapis.com/upload/v1beta/files',
@@ -898,6 +902,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       if (audioHash) {
         try { await budgetKvPut(env.DUANOS_KV, asrHashKvKey(audioHash), jobId, { expirationTtl: ASR_KV_TTL_SECONDS }); } catch { /* ignore */ }
       }
+      created = true;
       registerFreshJob(jobId);
       return new Response(JSON.stringify({ id: jobId, status: 'processing' }), { status: 202, headers: { 'Content-Type': 'application/json' } });
     };
@@ -905,9 +910,10 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       const breaker = await readBreaker(env.DUANOS_KV);
       if (breaker) return createAwaitingJob(breaker.until, 'quota breaker open');
       // 预算网关：新录音优先池；deny 只排队回 202，不提交上游不回错误
-      const budget = await checkBudget(env.DUANOS_KV, { priority: 'new' });
+      const budget = await reserve(env, 'new');
       if (!budget.allowed) return createAwaitingJob(budget.retryAt ?? Date.now() + 60_000, `budget:${budget.reason}`);
-      await recordSubmission(env.DUANOS_KV, { priority: 'new' });
+    } else if (coordinator(env) && !(await reserve(env, 'new')).allowed) {
+      return openAiErrorResponse('Budget exhausted', 429, 'rate_limit_error');
     }
 
     // 不在请求内对 429/503 立即重试：配额耗尽时 1/2/4 秒重试只会加剧风暴，
@@ -989,6 +995,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
         }
       }
 
+      created = true;
       registerFreshJob(jobId);
       return new Response(
         JSON.stringify({
@@ -1073,5 +1080,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
       502,
       'server_error',
     );
+  } finally {
+    await lease?.finish(created);
   }
 }
