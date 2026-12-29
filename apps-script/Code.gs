@@ -333,13 +333,31 @@ function findLedgerRow_(sheet, expected) {
   return 0;
 }
 
-function listLedgerRows_(spreadsheetId, since) {
+// Keep the nine-column sheet format. Associate only DuanOS writes with
+// their request ID. No reverse lookup for historical or ambiguous rows.
+function ledgerIdentityKey_(row) {
+  var fields = row.map(cellText_);
+  fields[3] = Number(fields[3]).toFixed(2);
+  var hash = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, JSON.stringify(fields), Utilities.Charset.UTF_8);
+  return 'ledger-row:' + Utilities.base64EncodeWebSafe(hash);
+}
+
+function indexLedgerRow_(properties, row, id) {
+  var key = ledgerIdentityKey_(row);
+  var prior = properties.getProperty(key);
+  properties.setProperty(key, prior && prior !== id ? 'ambiguous' : id);
+}
+
+function listLedgerRows_(spreadsheetId, since, ids) {
   var sheet = SpreadsheetApp.openById(spreadsheetId).getSheetByName(LEDGER_SHEET);
   if (!sheet) throw new Error('LEDGER_SHEET_NOT_FOUND');
   var lastRow = sheet.getLastRow();
   if (lastRow < 2) return [];
   var values = sheet.getRange(1, 1, lastRow, 9).getValues();
   var rows = [];
+  var props = PropertiesService.getScriptProperties();
+  var counts = Object.create(null);
+  var keys = [];
   // Skip the header row (r === 0) and fully empty rows (e.g. the known gap at row 256).
   for (var r = values.length - 1; r >= 1; r--) {
     var row = values[r];
@@ -366,9 +384,16 @@ function listLedgerRows_(spreadsheetId, since) {
         ? Utilities.formatDate(row[8], 'Asia/Shanghai', 'yyyy-MM-dd HH:mm:ss')
         : cellText_(row[8])
     ]);
-    if (rows.length >= 500) break;
+    var key = ledgerIdentityKey_(rows[rows.length - 1]);
+    counts[key] = (counts[key] || 0) + 1;
+    keys.push(key);
   }
-  return rows.reverse();
+  keys.slice(0, 500).reverse().forEach(function(key) {
+    var id = counts[key] === 1 && props.getProperty(key);
+    var state = id && id !== 'ambiguous' && props.getProperty('ledger:' + id);
+    ids.push(state === 'sheet_written' || state === 'complete' ? id : null);
+  });
+  return rows.slice(0, 500).reverse();
 }
 
 function receiptBody_(p) {
@@ -393,7 +418,9 @@ function doPost(e) {
     if (request.action === 'ledger.list') {
       var spreadsheetId = properties.getProperty('SPREADSHEET_ID');
       if (!spreadsheetId) throw new Error('NOT_CONFIGURED');
-      return output_({ ok: true, rows: listLedgerRows_(spreadsheetId, request.payload.since) });
+      var ids = [];
+      var listed = listLedgerRows_(spreadsheetId, request.payload.since, ids);
+      return output_({ ok: true, rows: listed, ids: ids });
     }
     var lock = LockService.getScriptLock(); lock.waitLock(10000);
     try {
@@ -526,12 +553,14 @@ function doPost(e) {
               !rowsMatch_(sheet.getRange(reserved, 1, 1, 9).getValues()[0], expectedRow)) {
             throw new Error('BRIDGE_REQUEST_FAILED');
           }
+          indexLedgerRow_(properties, expectedRow, request.requestId);
           properties.setProperty(stateKey, 'sheet_written');
           return output_({ ok: true, duplicate: true });
         }
         if (state) throw new Error('BRIDGE_REQUEST_FAILED');
         properties.setProperty(stateKey, 'appending:' + (sheet.getLastRow() + 1));
         sheet.appendRow(expectedRow);
+        indexLedgerRow_(properties, expectedRow, request.requestId);
         properties.setProperty(stateKey, 'sheet_written');
         return output_({ ok: true, duplicate: false });
       }
