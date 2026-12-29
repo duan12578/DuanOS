@@ -1,0 +1,13 @@
+name = "duanos-recordings"
+main = "index.ts"
+compatibility_date = "2025-06-01"
+workers_dev = false
+preview_urls = false
+
+[[durable_objects.bindings]]
+name = "RECORDING_COORDINATOR"
+class_name = "RecordingCoordinator"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RecordingCoordinator"]
