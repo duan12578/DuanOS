@@ -53,7 +53,7 @@ export function recognize(text: string, now = new Date()): Draft {
     const clock = source.match(/(\d{1,2})(?:[:：](\d{2})|点(半|\d{1,2}分?)?)/);
     if (clock) {
       let h = +clock[1]; const m = clock[2] ? +clock[2] : clock[3] === '半' ? 30 : parseInt(clock[3] || '0');
-      if (/下午|晚上|今晚/.test(source) && h < 12) h += 12;
+      if (/下午|晚上|今晚|明晚/.test(source) && h < 12) h += 12;
       if (/凌晨/.test(source) && h === 12) h = 0;
       const dayOffset = /后天/.test(source) ? 2 : /明天|明早|明晚/.test(source) ? 1 : 0;
       const d = explicit ?? beijingDate(new Date(now.getTime() + dayOffset * 86400000));
@@ -92,13 +92,15 @@ export function ledgerEntryFromRow(row: readonly string[], id: string): Entry | 
   const amountCents = moneyCents(amount);
   if (amountCents === undefined) return null;
   if (!account || !content) return null;
-  if (isNaN(Date.parse(recordedAt))) return null;
+  const stamp = /^(\d{4}-\d{2}-\d{2})[ T]([01]\d|2[0-3]):([0-5]\d)(:[0-5]\d(?:\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})?$/.exec(recordedAt);
+  if (!stamp || !validDate(stamp[1])) return null;
+  const instant = Date.parse(recordedAt.replace(' ', 'T') + (stamp[5] ? '' : '+08:00'));
+  if (!Number.isFinite(instant)) return null;
   const direction: LedgerDirection = type === '转账' ? 'transfer' : type === '收入' ? 'income' : 'expense';
   if (direction === 'transfer') {
     if (!counterpartyAccount || normalizeAccount(account) === normalizeAccount(counterpartyAccount)) return null;
   }
-  // Sheet recordedAt is Beijing 'yyyy-MM-dd HH:mm:ss'; convert to ISO.
-  const createdAt = new Date(recordedAt.replace(' ', 'T') + '+08:00').toISOString();
+  const createdAt = new Date(instant).toISOString();
   return {
     id,
     kind: 'ledger',
