@@ -63,6 +63,8 @@ function Field({ label, value, onChange, placeholder, numeric = false, multiline
 function FanearImportCard({ authenticated }: { authenticated: boolean }) {
   const { C, s } = useTheme();
   const fileRef = useRef<any>(null);
+  const pendingKey = 'fanear.pendingImport.v1';
+  const epoch = useRef(0);
   const pollTimerRef = useRef<any>(null);
   const [fileName, setFileName] = useState('');
   const [recordedAt, setRecordedAt] = useState('');
@@ -72,9 +74,24 @@ function FanearImportCard({ authenticated }: { authenticated: boolean }) {
   const [failed, setFailed] = useState(false);
   const [fallbackText, setFallbackText] = useState('');
   const clearPollTimer = () => {
-    if (pollTimerRef.current != null) { clearInterval(pollTimerRef.current); pollTimerRef.current = null; }
+    epoch.current++;
+    if (pollTimerRef.current != null) { clearTimeout(pollTimerRef.current); pollTimerRef.current = null; }
   };
-  useEffect(() => clearPollTimer, []);
+  useEffect(() => {
+    setBusy(false);
+    setImportId('');
+    setFailed(false);
+    setStatusText('');
+    if (Platform.OS !== 'web' || !authenticated) return;
+    const current = epoch.current;
+    void AsyncStorage.getItem(pendingKey).then(id => {
+      if (id && current === epoch.current) {
+        setImportId(id);
+        setStatusText('上次导入结果待核对，请继续查询。');
+      }
+    }).catch(() => {});
+    return clearPollTimer;
+  }, [authenticated]);
   if (Platform.OS !== 'web' || !authenticated) {
     return <View style={[s.card, { padding: 20, gap: 12 }]}><Text style={s.sectionTitle}>饭耳录音导入</Text><Text style={s.subtitle}>登录云端后，在网页版选择饭耳导出的录音文件，Gemini 转写后自动进每日复盘整理。</Text></View>;
   }
@@ -89,36 +106,69 @@ function FanearImportCard({ authenticated }: { authenticated: boolean }) {
       fileRef.current = picked;
       setFileName(typeof picked.name === 'string' ? picked.name : 'recording.m4a');
       if (Number.isFinite(picked.lastModified)) setRecordedAt(new Date(picked.lastModified).toISOString());
-      setFailed(false); setStatusText('');
+      clearPollTimer(); setImportId(''); setFailed(false); setStatusText('');
     };
     input.click();
   };
   const startPolling = (targetId: string) => {
     clearPollTimer();
-    pollTimerRef.current = setInterval(async () => {
+    const current = epoch.current;
+    let attempts = 0;
+    let errors = 0;
+    setBusy(true);
+    setStatusText('转写中，查询暂停后可继续查询原任务。');
+    const poll = async () => {
+      if (current !== epoch.current) return;
+      attempts++;
       try {
         const res = await fetchImportStatus(targetId);
+        if (current !== epoch.current) return;
+        errors = 0;
         if (res.status === 'done') {
-          clearPollTimer(); setBusy(false); setFailed(false);
+          setBusy(false); setFailed(false); setImportId('');
+          void AsyncStorage.setItem(pendingKey, '').catch(() => {});
           setStatusText(`完成：${res.chars ?? 0} 字，已入库第 ${res.row ?? '?'} 行，等待整理进复盘`);
-        } else if (res.status === 'failed') {
-          clearPollTimer(); setBusy(false); setFailed(true);
-          setStatusText('Gemini 转写失败，可用饭耳苹果转写兜底');
+          return;
         }
-      } catch { /* transient, keep polling */ }
-    }, 5000);
+        if (res.status === 'failed') {
+          setBusy(false); setFailed(true);
+          setStatusText('Gemini 转写失败，可用饭耳苹果转写兜底');
+          return;
+        }
+      } catch (err: any) {
+        if (current !== epoch.current) return;
+        if (err?.code === 'BACKGROUND_TIMEOUT') {
+          setBusy(false);
+          setStatusText('后台已超时，入库情况未确认。请先核对记录，避免重复上传。');
+          return;
+        }
+        errors++;
+      }
+      if (attempts >= 60 || errors >= 5) {
+        setBusy(false);
+        setStatusText('自动查询已暂停，结果未确认。请继续查询，无需重新上传。');
+        return;
+      }
+      pollTimerRef.current = setTimeout(poll, Math.min(30000, 5000 * 2 ** errors));
+    };
+    pollTimerRef.current = setTimeout(poll, 5000);
   };
   const handleUpload = async () => {
     const file: any = fileRef.current;
     if (!file || busy) return;
-    clearPollTimer(); setBusy(true); setFailed(false); setStatusText('上传中…');
+    clearPollTimer();
+    const current = epoch.current;
+    setBusy(true); setFailed(false); setStatusText('上传中…');
     try {
       const effectiveRecordedAt = recordedAt.trim() || (Number.isFinite(file.lastModified) ? new Date(file.lastModified).toISOString() : new Date().toISOString());
       const created = await importRecording(file, effectiveRecordedAt, fileName || file.name || 'audio.m4a');
+      if (!created.import_id) throw new Error('缺少任务编号');
+      await AsyncStorage.setItem(pendingKey, created.import_id).catch(() => {});
+      if (current !== epoch.current) return;
       setImportId(created.import_id);
-      setStatusText('转写中…（长录音需要几分钟，可离开页面，回来在数据页看结果）');
       startPolling(created.import_id);
     } catch (err: any) {
+      if (current !== epoch.current) return;
       setBusy(false);
       setStatusText(`上传失败：${err?.message ?? String(err)}`);
     }
@@ -128,7 +178,8 @@ function FanearImportCard({ authenticated }: { authenticated: boolean }) {
     setBusy(true);
     try {
       const res = await submitImportFallback(importId, fallbackText);
-      setFailed(false); setBusy(false);
+      setFailed(false); setBusy(false); setImportId('');
+      void AsyncStorage.setItem(pendingKey, '').catch(() => {});
       setStatusText(`完成：${res.chars ?? fallbackText.length} 字，已入库第 ${res.row ?? '?'} 行，等待整理进复盘`);
     } catch (err: any) {
       setBusy(false);
@@ -148,7 +199,8 @@ function FanearImportCard({ authenticated }: { authenticated: boolean }) {
         <TextInput style={s.input} value={recordedAt} onChangeText={setRecordedAt} placeholder="2026-12-14T08:00:00+08:00" placeholderTextColor={C.muted} editable={!busy} />
         <Text style={s.caption}>默认取文件修改时间，可改；格式 ISO，如 2026-12-14T08:00:00+08:00</Text>
       </View>
-      <Button title="上传并转写" onPress={() => void handleUpload()} disabled={!fileName || busy} />
+      <Button title="上传并转写" onPress={() => void handleUpload()} disabled={!fileName || busy || !!importId} />
+      {importId && !busy && !failed ? <Button title="继续查询" onPress={() => startPolling(importId)} secondary /> : null}
       {statusText ? <Text style={s.body}>{statusText}</Text> : null}
       {failed ? (
         <View style={{ gap: 10 }}>
