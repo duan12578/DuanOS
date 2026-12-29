@@ -2,6 +2,7 @@ import type { PagesContext } from '../../../../../../_lib/types.ts';
 import { parseTranscribeResponse } from '../../../../transcribe.ts';
 import {
   asrKvKey,
+  sha256Hex,
   authenticate,
   clearBreakerCount,
   isDailyQuotaError,
@@ -23,7 +24,8 @@ import {
   truncateDetail,
   type AsrSlice,
 } from '../transcriptions.ts';
-import { budgetKvPut, budgetRetryAfterSeconds, checkBudget, isNewRecordingTask, recordSubmission } from '../budget.ts';
+import { acquire, coordinator, reserve } from '../../../../../../_lib/recordings.ts';
+import { budgetKvPut, budgetRetryAfterSeconds, isNewRecordingTask } from '../budget.ts';
 
 interface AsrJobRecord {
   interaction_id: string;
@@ -217,7 +219,13 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     return processingResponse(id, retryAfter);
   }
 
+  const lease = coordinator(env)
+    ? await acquire(env, 'transition:' + await sha256Hex(new TextEncoder().encode(id + ':' + kvRaw).buffer as ArrayBuffer))
+    : undefined;
+  if (lease === null) return processingResponse(id, 20);
+  let changed = false;
   const saveJob = async (next: AsrJobRecord): Promise<void> => {
+    changed = true;
     await budgetKvPut(env.DUANOS_KV, kvKey, JSON.stringify({ ...next, updated_at: new Date().toISOString() }), {
       expirationTtl: ASR_KV_TTL_SECONDS,
     });
@@ -230,11 +238,11 @@ export async function onRequest(context: PagesContext): Promise<Response> {
   ): Promise<{ id: string | null; error?: string; status?: number; detail?: string; budgetReason?: string; budgetRetryAt?: number }> => {
     // 预算网关：新录音优先、积压池 60/天；deny 只排队，不计失败不终局
     const priority = isNewRecordingTask(job) ? 'new' : 'backlog';
-    const budget = await checkBudget(env.DUANOS_KV, { priority });
+    const budget = await reserve(env, priority);
     if (!budget.allowed) {
       return { id: null, error: `budget:${budget.reason}`, budgetReason: budget.reason, budgetRetryAt: budget.retryAt };
     }
-    await recordSubmission(env.DUANOS_KV, { priority });
+    changed = true;
     try {
       const res = await fetch(
         'https://generativelanguage.googleapis.com/v1beta/interactions',
@@ -523,5 +531,7 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     return processingResponse(id);
   } catch {
     return processingResponse(id);
+  } finally {
+    await lease?.finish(changed);
   }
 }
