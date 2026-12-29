@@ -513,12 +513,25 @@ function doPost(e) {
       var stateKey = 'ledger:' + request.requestId;
       var state = properties.getProperty(stateKey);
       if (request.action === 'ledger.append') {
-        if (state === 'sheet_written' || state === 'complete') return output_({ ok: true, duplicate: true });
+        if (state === 'sheet_written' || state === 'sending' || state === 'complete') return output_({ ok: true, duplicate: true });
         var spreadsheetId = properties.getProperty('SPREADSHEET_ID');
         if (!spreadsheetId) throw new Error('NOT_CONFIGURED');
         var sheet = SpreadsheetApp.openById(spreadsheetId).getSheetByName(LEDGER_SHEET);
         if (!sheet) throw new Error('LEDGER_SHEET_NOT_FOUND');
-        sheet.appendRow(ledgerRow_(request.payload));
+        // Reserve the slot before writing. Never replay an ambiguous append.
+        var expectedRow = ledgerRow_(request.payload);
+        if (state && state.indexOf('appending:') === 0) {
+          var reserved = Number(state.slice(10));
+          if (!Number.isInteger(reserved) || reserved < 1 || reserved > sheet.getLastRow() ||
+              !rowsMatch_(sheet.getRange(reserved, 1, 1, 9).getValues()[0], expectedRow)) {
+            throw new Error('BRIDGE_REQUEST_FAILED');
+          }
+          properties.setProperty(stateKey, 'sheet_written');
+          return output_({ ok: true, duplicate: true });
+        }
+        if (state) throw new Error('BRIDGE_REQUEST_FAILED');
+        properties.setProperty(stateKey, 'appending:' + (sheet.getLastRow() + 1));
+        sheet.appendRow(expectedRow);
         properties.setProperty(stateKey, 'sheet_written');
         return output_({ ok: true, duplicate: false });
       }
@@ -539,7 +552,16 @@ function doPost(e) {
       if (state !== 'sheet_written') throw new Error('SHEET_NOT_WRITTEN');
       var receiptEmail = properties.getProperty('RECEIPT_EMAIL');
       if (!receiptEmail) throw new Error('NOT_CONFIGURED');
-      MailApp.sendEmail(receiptEmail, 'DuanOS 记账成功回执', receiptBody_(request.payload));
+      // A lost completion marker cannot establish delivery. Keep 'sending'
+      // until reconciled instead of issuing a second receipt.
+      var body = receiptBody_(request.payload);
+      properties.setProperty(stateKey, 'sending');
+      try {
+        MailApp.sendEmail(receiptEmail, 'DuanOS 记账成功回执', body);
+      } catch (mailFailure) {
+        properties.setProperty(stateKey, 'sheet_written');
+        throw mailFailure;
+      }
       properties.setProperty(stateKey, 'complete');
       return output_({ ok: true, duplicate: false });
     } finally { lock.releaseLock(); }
