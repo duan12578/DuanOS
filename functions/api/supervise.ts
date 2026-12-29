@@ -12,6 +12,7 @@ const RETRY_DELAYS_MS = [1000, 2000] as const;
 const INTERACTIONS_URL = 'https://generativelanguage.googleapis.com/v1beta/interactions';
 
 interface SuperviseRequestBody {
+  mode?: unknown;
   goal?: unknown;
   report?: unknown;
   question?: unknown;
@@ -57,6 +58,20 @@ export function buildSupervisorPrompt(goal: string, report: string, question?: s
     `【工作报告】\n${report}`,
   ];
   if (question && question.trim().length > 0) {
+    sections.push(`【追问/焦点】\n${question}`);
+  }
+  return sections.join('\n\n');
+}
+
+export function buildMeetingPrompt(goal: string, report: string, question?: string): string {
+  const sections = [
+    '你是 Gemini，作为多 AI 会议成员，请基于议题与简报独立发言。证据不足时请明确说明，不要编造事实。',
+    '使用简体中文，按以下顺序分四节输出：',
+    '1. 结论\n2. 理由（不超过 5 条）\n3. 风险或反对意见（至少 1 条）\n4. 建议下一步',
+    `【议题】\n${goal}`,
+    `【简报】\n${report}`,
+  ];
+  if (question?.trim()) {
     sections.push(`【追问/焦点】\n${question}`);
   }
   return sections.join('\n\n');
@@ -136,6 +151,10 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     return jsonResponse({ ok: false, error: 'BAD_REQUEST' }, 400);
   }
 
+  if (body.mode !== undefined && body.mode !== 'supervise' && body.mode !== 'meeting') {
+    return jsonResponse({ ok: false, error: 'BAD_REQUEST' }, 400);
+  }
+
   const questionStr = typeof body.question === 'string' ? body.question : '';
   const totalLength = body.goal.length + body.report.length + questionStr.length;
   if (totalLength > MAX_INPUT_LENGTH) {
@@ -150,7 +169,8 @@ export async function onRequest(context: PagesContext): Promise<Response> {
     model = body.model as AllowedModel;
   }
 
-  const prompt = buildSupervisorPrompt(body.goal, body.report, questionStr || undefined);
+  const buildPrompt = body.mode === 'meeting' ? buildMeetingPrompt : buildSupervisorPrompt;
+  const prompt = buildPrompt(body.goal, body.report, questionStr || undefined);
   const startedAt = Date.now();
 
   let upstreamRes: Response | null = null;

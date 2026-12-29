@@ -3,6 +3,7 @@ import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   onRequest,
+  buildMeetingPrompt,
   buildSupervisorPrompt,
   parseSuperviseResponse,
 } from '../functions/api/supervise.ts';
@@ -72,7 +73,59 @@ describe('parseSuperviseResponse', () => {
   });
 });
 
+describe('buildMeetingPrompt', () => {
+  it('requests a four-part meeting contribution in Simplified Chinese', () => {
+    const prompt = buildMeetingPrompt('是否增设阅读角', '有两张空桌', '   ');
+    assert.match(prompt, /多 AI 会议成员/);
+    assert.match(prompt, /简体中文/);
+    assert.ok(prompt.includes('1. 结论\n2. 理由（不超过 5 条）\n3. 风险或反对意见（至少 1 条）\n4. 建议下一步'));
+    assert.ok(prompt.includes('【议题】\n是否增设阅读角'));
+    assert.ok(prompt.includes('【简报】\n有两张空桌'));
+    assert.doesNotMatch(prompt, /VERDICT|追问/);
+  });
+});
+
 describe('onRequest', () => {
+  it('keeps the supervisor prompt unless meeting mode is explicitly selected', async () => {
+    const inputs: string[] = [];
+    globalThis.fetch = async (_url, init) => {
+      inputs.push(JSON.parse(String(init?.body)).input);
+      return Response.json({ output_text: '模拟发言' });
+    };
+    const goal = '是否增设阅读角';
+    const report = '有两张空桌';
+    const question = '如何试行？';
+    for (const mode of [undefined, 'supervise', 'meeting']) {
+      const res = await onRequest(
+        makeContext({ authHeader: `Bearer ${FAKE_SECRET}`, body: { goal, report, question, mode } }),
+      );
+      assert.equal(res.status, 200);
+      assert.equal((await res.json() as { review: string }).review, '模拟发言');
+    }
+    const supervisor = buildSupervisorPrompt(goal, report, question);
+    assert.deepEqual(inputs, [supervisor, supervisor, buildMeetingPrompt(goal, report, question)]);
+    assert.ok(inputs[2].includes(question));
+  });
+
+  it('rejects invalid modes before calling Gemini', async () => {
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls++;
+      return Response.json({});
+    };
+    for (const mode of ['', 'Meeting', 'unknown', null, false, 0, {}, ['meeting']]) {
+      const res = await onRequest(
+        makeContext({
+          authHeader: `Bearer ${FAKE_SECRET}`,
+          body: { goal: '是否增设阅读角', report: '有两张空桌', mode },
+        }),
+      );
+      assert.equal(res.status, 400);
+      assert.deepEqual(await res.json(), { ok: false, error: 'BAD_REQUEST' });
+    }
+    assert.equal(calls, 0);
+  });
+
   it('returns 401 when Authorization header is missing', async () => {
     const res = await onRequest(makeContext({}));
     assert.equal(res.status, 401);
