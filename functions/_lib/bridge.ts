@@ -34,6 +34,7 @@ export type LedgerRow = [string, string, string, string, string, string, string,
 export type LedgerListResult = {
   ok: true;
   rows: LedgerRow[];
+  ids?: (string | null)[];
 };
 
 export type BridgePayload = LedgerPayload | ReviewPayload | ReviewStatusPayload | LedgerListPayload;
@@ -270,6 +271,13 @@ export async function callBridge(env: Env, action: BridgeAction, payload: Bridge
     return { ok: true, statuses: parseReviewStatuses((result as { statuses?: unknown }).statuses, (payload as ReviewStatusPayload).ids) };
   }
   if (action === 'ledger.list') {
-    return { ok: true, rows: parseLedgerRows((result as { rows?: unknown }).rows) };
+    const rows = parseLedgerRows((result as { rows?: unknown }).rows);
+    const ids = (result as { ids?: unknown }).ids;
+    if (ids === undefined) return { ok: true, rows };
+    if (!Array.isArray(ids) || ids.length !== rows.length ||
+        !ids.every(id => id === null || (typeof id === 'string' && /^[A-Za-z0-9_-]{8,128}$/.test(id)))) {
+      throw new BridgeError('BRIDGE_REMOTE_ERROR');
+    }
+    return { ok: true, rows, ids };
   }
 }
