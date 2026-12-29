@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { beijingDate, decodeEntries, makeEntry, moneyCents, parseTime, recognize, totals, validate } from '../src/domain.ts';
+import { ledgerEntryFromRow, beijingDate, decodeEntries, makeEntry, moneyCents, parseTime, recognize, totals, validate } from '../src/domain.ts';
 const now = new Date('2026-09-12T14:00:00Z');
 test('recognizes the four intents without a network or provider key', () => {
   assert.equal(recognize('微信支付午饭25元', now).kind, 'ledger');
@@ -85,4 +85,14 @@ test('persistence rejects corrupt data instead of overwriting it', () => {
 test('empty, oversized and unclassified entries cannot be created', () => {
   assert.throws(() => makeEntry(recognize('', now), '1', now));
   assert.ok(validate({ ...recognize('待办：读书', now), text: 'a'.repeat(4001) }, now));
+});
+
+test('explicit offsets survive import and malformed dates skip only their own row', () => {
+  const parse = (stamp: string) => ledgerEntryFromRow(['2026-01-01','支出','','1','现金','test','','',stamp], 'test-row')?.createdAt;
+  for (const stamp of ['2026-01-01 10:30:00', '2026-01-01T02:30:00Z', '2026-01-01T10:30:00+08:00']) {
+    assert.equal(parse(stamp), '2026-01-01T02:30:00.000Z');
+  }
+  assert.equal(parse('2026-02-30 10:30:00'), undefined);
+  assert.equal(parse('2026-01-01 24:01:00'), undefined);
+  assert.equal(recognize('明晚8点提醒我', now).time, '2026-09-13 20:00');
 });
